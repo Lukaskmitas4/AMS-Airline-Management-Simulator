@@ -1,0 +1,604 @@
+// ---------- The Routes page and the Fleet page ----------
+
+const planeUI = {};          // plane id -> { row: its row on the Routes page, card: its card on the Fleet page }
+const fleetModelEls = {};    // model id -> its card on the Fleet page
+let fleetModelId = null;     // the model whose aircraft are shown (null = the list of models)
+let routeSignature = "";     // changes when routes are opened or closed
+let routeDialogRouteId = null;
+
+// ---------- Small helpers ----------
+function airportCode(airport) {
+  return airport.iata || airport.id;
+}
+
+// "1h 05m", "35m"
+function formatHM(minutes) {
+  const total = Math.max(0, Math.round(minutes));
+  const hours = Math.floor(total / 60);
+  const mins = total % 60;
+  return hours > 0 ? `${hours}h ${String(mins).padStart(2, "0")}m` : `${mins}m`;
+}
+
+// "5 hours", "12 days", "3 months", "2 y 4 m"
+function formatAge(ms) {
+  const safe = Math.max(0, ms);
+  const days = Math.floor(safe / 86400000);
+  if (days < 1) return `${Math.floor(safe / 3600000)} hours`;
+  if (days < 60) return `${days} days`;
+  const years = Math.floor(days / 365);
+  const months = Math.floor((days % 365) / 30);
+  return years > 0 ? `${years} y ${months} m` : `${months} months`;
+}
+
+function planeById(id) {
+  return state.planes.find(p => String(p.id) === String(id));
+}
+
+// Hours until a check is due. Flights are turned into hours with the route's flight time.
+function hoursToCheck(plane, key) {
+  const spec = maintSpec(plane).checks[key];
+  const since = plane.maint.since[key];
+  const route = getRoute(plane);
+  const hoursPerFlight = route ? route.distanceKm / plane.speedKmh : 1;
+  const options = [];
+  if (spec.intervalHours) options.push(spec.intervalHours - since.hours);
+  if (spec.intervalFlights) options.push((spec.intervalFlights - since.flights) * hoursPerFlight);
+  return options.length > 0 ? Math.min(...options) : Infinity;
+}
+
+// "134h to A check" for whichever check comes first
+function nextCheckText(plane) {
+  let best = null;
+  ["a", "c", "d"].forEach(key => {
+    const hours = hoursToCheck(plane, key);
+    if (!best || hours < best.hours) best = { key: key, hours: hours };
+  });
+  const letter = best.key.toUpperCase();
+  if (best.hours <= 0) return `${letter} check due`;
+  return `${Math.round(best.hours).toLocaleString()}h to ${letter} check`;
+}
+
+// The daily demand of a route (each way), split over the cabin classes
+function demandByClass(route) {
+  const total = demandPerDay(route);
+  return DEMAND_CLASSES.map(c => Math.round(total * c.share)).join(" - ");
+}
+
+// A short line about what the plane is doing, or "" if it is simply ready
+function planeStatusText(plane) {
+  const here = AIRPORT_BY_ID[plane.locationId];
+  if (plane.status === "flying") {
+    const remaining = Math.max(0, flightDurationMinutes(plane) - plane.minutesFlown);
+    return `${plane.ferryToId ? "Ferry flight" : "Flying"}, lands in ${formatHM(remaining)}${realTimeNote(remaining)}`;
+  }
+  if (plane.status === "turnaround") {
+    return `Turnaround, ready in ${formatHM(plane.turnaroundLeft)}`;
+  }
+  if (plane.status === "maintenance") {
+    const job = plane.maint.job;
+    return `${job ? job.label : "Maintenance"}, back in ${formatDuration(job ? job.minutesLeft : 0)}`;
+  }
+  const reason = groundedReason(plane);
+  if (reason) return plane.grounded ? "Grounded by you" : `Grounded: ${reason}`;
+  if (getRoute(plane) && !isAtRouteEnd(plane)) {
+    return `Parked at ${airportCode(here)}, away from its route`;
+  }
+  return "";
+}
+
+// The label and state of the Depart button
+function departState(plane) {
+  const off = { label: "Depart", enabled: false };
+  if (plane.status !== "idle") return off;
+  if (!getRoute(plane)) return off;
+  if (groundedReason(plane)) return { label: "Grounded", enabled: false };
+
+  if (!isAtRouteEnd(plane)) {
+    // Parked away from the route: the next step is an empty ferry flight
+    const target = nearestRouteEnd(plane);
+    const km = haversineKm(AIRPORT_BY_ID[plane.locationId], target);
+    return { label: `Ferry to ${airportCode(target)}`, enabled: true };
+  }
+  return { label: "Depart", enabled: true };
+}
+
+// The Ground button: the plane stays on the ground until you let it fly again
+function toggleGround(plane) {
+  if (plane.status === "flying") return;
+  plane.grounded = !plane.grounded;
+  addLog(plane.grounded ? `${plane.name} was grounded` : `${plane.name} may fly again`);
+  toastSuccess(plane.grounded ? "Aircraft grounded" : "Aircraft released",
+               plane.grounded ? `${plane.name} will stay on the ground` : `${plane.name} may fly again`);
+  render();
+}
+
+// ---------- Building the pages ----------
+function buildPlaneElement(plane) {
+  planeUI[plane.id] = { row: buildRouteRow(plane), card: buildFleetCard(plane) };
+  buildMaintenanceRow(plane);
+}
+
+function removePlaneUI(planeId) {
+  const ui = planeUI[planeId];
+  if (ui) {
+    ui.row.root.remove();
+    ui.card.root.remove();
+    delete planeUI[planeId];
+  }
+  removeMaintenanceRow(planeId);
+}
+
+// One row on the Routes page
+function buildRouteRow(plane) {
+  const root = document.createElement("div");
+  root.className = "route-row hidden";
+  root.innerHTML = `
+    <div class="rr-left">
+      <div class="rr-reg"></div>
+      <div class="rr-demand"></div>
+      <div class="rr-wear"></div>
+    </div>
+    <div class="rr-center">
+      <div class="rr-route"></div>
+      <div class="rr-time"></div>
+      <div class="rr-status"></div>
+    </div>
+    <div class="rr-buttons">
+      <button class="rr-depart">Depart</button>
+      <button class="rr-ground">Ground</button>
+    </div>`;
+
+  const row = {
+    root: root,
+    reg: root.querySelector(".rr-reg"),
+    demand: root.querySelector(".rr-demand"),
+    wear: root.querySelector(".rr-wear"),
+    codes: root.querySelector(".rr-route"),
+    time: root.querySelector(".rr-time"),
+    status: root.querySelector(".rr-status"),
+    depart: root.querySelector(".rr-depart"),
+    ground: root.querySelector(".rr-ground"),
+  };
+  row.demand.title = `${DEMAND_CLASSES.map(c => c.name).join(" - ")} (passengers per day each way)`;
+
+  row.depart.addEventListener("click", () => depart(plane));
+  row.ground.addEventListener("click", () => toggleGround(plane));
+  root.addEventListener("click", event => {
+    if (event.target.closest("button")) return;   // the buttons do their own thing
+    if (getRoute(plane)) openRouteDialog(plane);
+  });
+
+  document.getElementById("route-rows").appendChild(root);
+  return row;
+}
+
+// One aircraft on the Fleet page (shown when its model is open)
+function buildFleetCard(plane) {
+  const root = document.createElement("div");
+  root.className = "aircraft-card hidden";
+  root.innerHTML = `
+    <h3 class="ac-reg"></h3>
+    <p class="ac-status"></p>
+    <div class="specs ac-specs"></div>
+    <div class="card-buttons">
+      <button class="ac-ferry">Ferry to…</button>
+      <button class="ac-maint">Maintenance ▸</button>
+      <button class="ac-sell">Sell</button>
+    </div>`;
+
+  const specs = root.querySelector(".ac-specs");
+  const fields = {};
+  const addField = (key, label) => {
+    const name = document.createElement("span");
+    name.textContent = label;
+    const value = document.createElement("span");
+    specs.append(name, value);
+    fields[key] = value;
+  };
+
+  addField("route", "Route");
+  addField("location", "Location");
+  addField("age", "Age");
+  addField("delivered", "Delivered");
+  addField("hours", "Flight hours");
+  addField("cycles", "Pressurization cycles");
+  addField("wear", "Wear");
+  addField("checks", "Checks used");
+  addField("nextCheck", "Next check");
+  addField("ratings", "Maintenance / repair rating");
+  addField("seats", "Seats");
+  addField("engines", "Engines");
+  addField("value", "Value");
+
+  const select = document.createElement("select");
+  fields.route.appendChild(select);
+  fillRouteSelect(select);
+  select.addEventListener("change", () => changeRoute(plane, select.value));
+
+  const card = {
+    root: root,
+    reg: root.querySelector(".ac-reg"),
+    status: root.querySelector(".ac-status"),
+    fields: fields,
+    select: select,
+    ferry: root.querySelector(".ac-ferry"),
+    sell: root.querySelector(".ac-sell"),
+  };
+
+  card.ferry.addEventListener("click", () => {
+    openPicker(airport => ferryTo(plane, airport.id), "Ferry to");
+  });
+  root.querySelector(".ac-maint").addEventListener("click", () => showPanel("maintenance"));
+  card.sell.addEventListener("click", () => sellPlane(plane));
+
+  document.getElementById("fleet-aircraft-list").appendChild(root);
+  return card;
+}
+
+function fillRouteSelect(select) {
+  const current = select.value;
+  select.innerHTML = "";
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "No route";
+  select.appendChild(none);
+  state.routes.forEach(route => {
+    const option = document.createElement("option");
+    option.value = route.id;
+    option.textContent = `${route.a} ⇄ ${route.b} (${route.distanceKm} km)`;
+    select.appendChild(option);
+  });
+  select.value = current;
+}
+
+// Called once when the game starts
+function buildPages() {
+  // The Fleet page: a card for every model, shown only when you own one
+  PLANE_MODELS.forEach(model => {
+    const root = document.createElement("div");
+    root.className = "model-card hidden";
+    root.innerHTML = `
+      <div class="shop-photo">
+        <span class="shop-photo-fallback">✈️</span>
+        <img alt="">
+      </div>
+      <h3></h3>
+      <p class="shop-sub"></p>
+      <p class="model-count"></p>
+      <p class="model-status"></p>`;
+    root.querySelector("h3").textContent = model.name;
+    root.querySelector(".shop-sub").textContent =
+      `${model.manufacturer || ""} · ${model.category || ""}`;
+    const img = root.querySelector("img");
+    img.alt = model.name;
+    img.addEventListener("error", () => { img.style.display = "none"; });
+    img.src = model.image || `images/${model.id}.jpg`;
+    root.addEventListener("click", () => openFleetModel(model.id));
+
+    document.getElementById("fleet-model-list").appendChild(root);
+    fleetModelEls[model.id] = {
+      root: root,
+      count: root.querySelector(".model-count"),
+      status: root.querySelector(".model-status"),
+    };
+  });
+  document.getElementById("fleet-back").addEventListener("click", showFleetModels);
+
+  // The Routes page
+  document.getElementById("new-route").addEventListener("click", openNewRouteDialog);
+  document.getElementById("nr-close").addEventListener("click", closeNewRouteDialog);
+  document.getElementById("nr-create").addEventListener("click", createRoute);
+  document.getElementById("nr-plane").addEventListener("change", () => {
+    const plane = planeById(document.getElementById("nr-plane").value);
+    setNewRouteAirport("nr-from", plane ? AIRPORT_BY_ID[plane.locationId] : null);
+  });
+  [["nr-from", "From"], ["nr-to", "To"]].forEach(([id, label]) => {
+    document.getElementById(id).addEventListener("click", () => {
+      openPicker(airport => setNewRouteAirport(id, airport), label);
+    });
+  });
+
+  // Clicking the dark background or pressing Escape closes the dialogs
+  document.getElementById("new-route-dialog").addEventListener("click", event => {
+    if (event.target.id === "new-route-dialog") closeNewRouteDialog();
+  });
+  document.getElementById("route-dialog").addEventListener("click", event => {
+    if (event.target.id === "route-dialog") closeRouteDialog();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      closeNewRouteDialog();
+      closeRouteDialog();
+    }
+  });
+
+  updateFleetLevel();
+}
+
+// ---------- The Fleet page ----------
+function updateFleetLevel() {
+  document.getElementById("fleet-models").classList.toggle("hidden", fleetModelId !== null);
+  document.getElementById("fleet-aircraft").classList.toggle("hidden", fleetModelId === null);
+}
+
+function openFleetModel(modelId) {
+  fleetModelId = modelId;
+  updateFleetLevel();
+  render();
+}
+
+function showFleetModels() {
+  fleetModelId = null;
+  updateFleetLevel();
+  render();
+}
+
+function renderFleetModels() {
+  const counts = {};
+  state.planes.forEach(plane => {
+    const model = modelOf(plane);
+    if (!model) return;
+    const c = counts[model.id] || (counts[model.id] = { total: 0, flying: 0, parked: 0, service: 0 });
+    c.total += 1;
+    if (plane.status === "flying") c.flying += 1;
+    else if (plane.status === "maintenance") c.service += 1;
+    else c.parked += 1;
+  });
+
+  PLANE_MODELS.forEach(model => {
+    const els = fleetModelEls[model.id];
+    const c = counts[model.id];
+    els.root.classList.toggle("hidden", !c);
+    if (!c) return;
+    els.count.textContent = `${c.total} aircraft`;
+    els.status.textContent = `${c.flying} flying · ${c.parked} on the ground · ${c.service} in maintenance`;
+  });
+
+  document.getElementById("fleet-empty").classList.toggle("hidden", state.planes.length > 0);
+
+  if (fleetModelId !== null) {
+    const c = counts[fleetModelId];
+    if (!c) {   // the last aircraft of this model was sold
+      showFleetModels();
+      return;
+    }
+    const model = PLANE_MODELS.find(m => m.id === fleetModelId);
+    document.getElementById("fleet-aircraft-title").textContent = `${model.name} · ${c.total} aircraft`;
+  }
+}
+
+function renderFleetCard(plane, card) {
+  const model = modelOf(plane);
+  const visible = Boolean(model) && fleetModelId === model.id;
+  card.root.classList.toggle("hidden", !visible);
+  if (!visible) return;
+
+  const m = plane.maint;
+  const spec = maintSpec(plane);
+  const here = AIRPORT_BY_ID[plane.locationId];
+  const idle = plane.status === "idle";
+  const percent = key => `${key.toUpperCase()} ${Math.round(checkProgress(plane, key) * 100)}%`;
+
+  card.reg.textContent = plane.name;
+  card.status.textContent = planeStatusText(plane) || `Parked at ${airportLabel(here)}`;
+
+  if (card.select.value !== (plane.routeId || "")) card.select.value = plane.routeId || "";
+  card.select.disabled = !idle;
+
+  const f = card.fields;
+  f.location.textContent = plane.status === "flying" ? "In the air" : airportLabel(here);
+  f.age.textContent = formatAge(state.clockMs - plane.deliveredAt);
+  f.delivered.textContent = new Date(plane.deliveredAt).toLocaleDateString("en-GB", {
+    day: "numeric", month: "short", year: "numeric",
+  });
+  f.hours.textContent = `${Math.floor(m.hours).toLocaleString()} h`;
+  f.cycles.textContent =
+    `${m.cycles.toLocaleString()} / ${spec.cycleLimit.toLocaleString()} (${Math.round(lifeFraction(plane) * 100)}%)`;
+  f.wear.textContent = `${m.wear.toFixed(1)}%`;
+  f.checks.textContent = `${percent("a")} · ${percent("c")} · ${percent("d")}`;
+  f.nextCheck.textContent = nextCheckText(plane);
+  f.ratings.textContent = `${spec.maintRating}/10 · ${spec.repairRating}/10`;
+  f.seats.textContent = seatText(plane);
+  f.engines.textContent = "Not chosen";
+  f.value.textContent = `$${sellValue(plane).toLocaleString()}`;
+
+  card.ferry.disabled = !idle;
+  card.sell.disabled = plane.status === "flying";
+  card.sell.textContent = `Sell ($${sellValue(plane).toLocaleString()})`;
+}
+
+// ---------- The Routes page ----------
+function renderRouteRow(plane, row) {
+  const route = getRoute(plane);
+  const show = Boolean(route) || plane.status === "flying";
+  row.root.classList.toggle("hidden", !show);
+  if (!show) return;
+
+  const leg = currentLeg(plane);
+  let codes = "";
+  let minutes = 0;
+  if (leg) {
+    codes = `${airportCode(leg.from)} - ${airportCode(leg.to)}`;
+    minutes = (leg.distanceKm / plane.speedKmh) * 60;
+  } else if (route) {
+    codes = `${airportCode(AIRPORT_BY_ID[route.aId])} - ${airportCode(AIRPORT_BY_ID[route.bId])}`;
+    minutes = (route.distanceKm / plane.speedKmh) * 60;
+  }
+
+  row.reg.textContent = plane.name;
+  row.demand.textContent = route ? `Demand ${demandByClass(route)}` : "Ferry flight";
+  row.wear.textContent = `${plane.maint.wear.toFixed(1)}% wear - ${nextCheckText(plane)}`;
+  row.codes.textContent = codes;
+  row.time.textContent = formatHM(minutes);
+  row.status.textContent = planeStatusText(plane);
+
+  const dep = departState(plane);
+  row.depart.textContent = dep.label;
+  row.depart.disabled = !dep.enabled;
+  row.ground.textContent = plane.grounded ? "Unground" : "Ground";
+  row.ground.disabled = plane.status === "flying";
+}
+
+function renderPlane(plane) {
+  const ui = planeUI[plane.id];
+  if (!ui) return;
+  renderRouteRow(plane, ui.row);
+  renderFleetCard(plane, ui.card);
+}
+
+// The route dropdowns on the Fleet page need a new list whenever routes are opened or closed
+function refreshRouteOptions() {
+  const signature = state.routes.map(r => r.id).join(",");
+  if (signature === routeSignature) return;
+  routeSignature = signature;
+  Object.values(planeUI).forEach(ui => fillRouteSelect(ui.card.select));
+}
+
+// Called from render() after all planes
+function renderPages() {
+  refreshRouteOptions();
+  renderFleetModels();
+  document.getElementById("routes-empty").classList.toggle("hidden", state.planes.some(p => getRoute(p)));
+  renderRouteDialog();
+}
+
+// ---------- The New Route dialog ----------
+function setNewRouteAirport(inputId, airport) {
+  const input = document.getElementById(inputId);
+  input.value = airport ? airportLabel(airport) : "";
+  if (airport) input.dataset.airportId = airport.id;
+  else delete input.dataset.airportId;
+}
+
+function openNewRouteDialog() {
+  const select = document.getElementById("nr-plane");
+  select.innerHTML = "";
+  state.planes.forEach(plane => {
+    const option = document.createElement("option");
+    option.value = plane.id;
+    option.textContent =
+      `${plane.name} · ${plane.modelName} · ${airportLabel(AIRPORT_BY_ID[plane.locationId])}`;
+    select.appendChild(option);
+  });
+
+  const first = state.planes[0];
+  setNewRouteAirport("nr-from", first ? AIRPORT_BY_ID[first.locationId] : null);
+  setNewRouteAirport("nr-to", null);
+  document.getElementById("nr-message").textContent =
+    first ? "" : "You need an aircraft first. Buy one in the Shop.";
+  document.getElementById("new-route-dialog").classList.remove("hidden");
+}
+
+function closeNewRouteDialog() {
+  document.getElementById("new-route-dialog").classList.add("hidden");
+}
+
+function createRoute() {
+  const plane = planeById(document.getElementById("nr-plane").value);
+  const fromId = document.getElementById("nr-from").dataset.airportId;
+  const toId = document.getElementById("nr-to").dataset.airportId;
+
+  if (!plane) { toastError("Can't create route", "You need an aircraft first. Buy one in the Shop."); return; }
+  if (!fromId || !toId) { toastError("Can't create route", "Choose both airports."); return; }
+  if (fromId === toId) { toastError("Can't create route", "Pick two different airports."); return; }
+  if (plane.status !== "idle") {
+    toastError("Can't create route", `${plane.name} must be parked and ready before it can get a new route.`);
+    return;
+  }
+
+  // The route may exist already (in either direction)
+  const existing = state.routes.find(r => r.id === `${fromId}-${toId}` || r.id === `${toId}-${fromId}`);
+  const route = existing || makeRoute(fromId, toId);
+  const reason = whyCannotFly(plane, route);
+  if (reason) { toastError("Can't fly this route", reason); return; }
+
+  if (!existing) {
+    state.routes.push(route);
+    addLog(`Opened route ${route.a} ⇄ ${route.b} (${route.distanceKm} km)`);
+  }
+  plane.routeId = route.id;   // the plane stays where it is. If it is away from the route, it ferries first.
+  toastSuccess(existing ? "Route assigned" : "Route opened",
+               `${plane.name} · ${route.a} ⇄ ${route.b} (${route.distanceKm} km)`);
+  closeNewRouteDialog();
+  render();
+}
+
+// ---------- The route details dialog (click a row) ----------
+function openRouteDialog(plane) {
+  const route = getRoute(plane);
+  if (!route) return;
+  routeDialogRouteId = route.id;
+
+  const A = AIRPORT_BY_ID[route.aId];
+  const B = AIRPORT_BY_ID[route.bId];
+  const box = document.getElementById("route-dialog-box");
+  box.innerHTML = `
+    <div class="picker-head"><strong class="rd-title"></strong><button class="rd-x">✕</button></div>
+    <p class="rd-places"></p>
+    <p class="rd-facts"></p>
+    <p>Ticket price: $<input class="rd-price" type="number" min="1"></p>
+    <p class="rd-live"></p>
+    <p class="rd-planes"></p>
+    <div class="rd-buttons">
+      <button class="rd-remove"></button>
+      <button class="rd-close-route">Close route</button>
+    </div>`;
+
+  box.querySelector(".rd-title").textContent = `${airportCode(A)} ⇄ ${airportCode(B)}`;
+  box.querySelector(".rd-places").textContent = `${airportLabel(A)} ⇄ ${airportLabel(B)}`;
+  box.querySelector(".rd-facts").textContent =
+    `${route.distanceKm} km · base demand ${formatDemand(route.demand)} passengers per day each way · ` +
+    `base ticket price $${route.basePrice}`;
+
+  const price = box.querySelector(".rd-price");
+  price.value = route.ticketPrice;
+  price.addEventListener("change", () => {
+    route.ticketPrice = Math.max(1, Math.round(Number(price.value)) || route.basePrice);
+    price.value = route.ticketPrice;
+    toastSuccess("Ticket price updated", `${route.a} ⇄ ${route.b}: $${route.ticketPrice}`);
+    render();
+  });
+
+  box.querySelector(".rd-x").addEventListener("click", closeRouteDialog);
+  const remove = box.querySelector(".rd-remove");
+  remove.textContent = `Remove ${plane.name} from this route`;
+  remove.addEventListener("click", () => {
+    if (plane.status !== "idle") {
+      toastError("Can't remove", "An aircraft can only be removed from a route while it is parked and ready.");
+      return;
+    }
+    plane.routeId = null;
+    toastSuccess("Removed from route", `${plane.name} no longer flies ${route.a} ⇄ ${route.b}`);
+    closeRouteDialog();
+    render();
+  });
+  box.querySelector(".rd-close-route").addEventListener("click", () => closeRoute(route));
+
+  document.getElementById("route-dialog").classList.remove("hidden");
+  renderRouteDialog();
+}
+
+function closeRouteDialog() {
+  document.getElementById("route-dialog").classList.add("hidden");
+  routeDialogRouteId = null;
+}
+
+// Keeps the numbers in the open dialog up to date
+function renderRouteDialog() {
+  if (routeDialogRouteId === null) return;
+  const route = state.routes.find(r => r.id === routeDialogRouteId);
+  if (!route) {
+    closeRouteDialog();
+    return;
+  }
+  const box = document.getElementById("route-dialog-box");
+  const classNames = DEMAND_CLASSES.map(c => c.name).join(" - ");
+  box.querySelector(".rd-live").textContent =
+    `Demand at this price: ${formatDemand(demandPerDay(route))} passengers per day each way ` +
+    `(${classNames}: ${demandByClass(route)}). ` +
+    `Waiting now, ${route.a}: ${waitingByClass(route.waiting.a)}, ${route.b}: ${waitingByClass(route.waiting.b)}. ` +
+    `Ticket prices: ${classPriceText(route)}.`;
+  const names = state.planes.filter(p => p.routeId === route.id).map(p => p.name);
+  box.querySelector(".rd-planes").textContent =
+    `Aircraft on this route: ${names.length > 0 ? names.join(", ") : "none"}`;
+}

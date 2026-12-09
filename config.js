@@ -1,0 +1,676 @@
+// ---------- Settings: change these to tune the game ----------
+const CONFIG = {
+  tickMs: 1000,              // one game tick every 1000 ms (1 second)
+  turnaroundMinutes: 30,     // time on the ground after landing
+  startMoney: 5000000,
+
+  // ---------- Cabin refit (changing the seating of a plane you own) ----------
+  refitCostFraction: 0.05,   // changing the whole cabin costs this share of the model's price (less if less is changed)
+  refitDowntimeHours: 96,    // out of service this long when the whole cabin is changed
+  refitMinHours: 12,         // but never less than this
+
+  // ---------- Pop-up messages ----------
+  toastHoldMs: 2000,           // a pop-up stays fully visible this long
+  toastFadeMs: 3000,           // then fades out over this long (total = hold + fade)
+  toastWidthPx: 318,           // fixed width of a pop-up (25% narrower than the dev bar)
+  resetConfirmMs: 4000,        // the "Are you sure?" on the Reset button goes back after this long
+
+  deliveryAirportId: "ENGM",       // new planes are delivered to this airport (ENGM = Oslo)
+  fuelBasePricePerKg: 1.5,        // normal fuel price, $ per kg (the market moves around it)
+  fuelPriceUpdateMinutes: 1440,   // the price changes once every 1440 game minutes (24 hours)
+  fuelChangeMinPct: 0.5,          // each change is at least this many percent
+  fuelChangeMaxPct: 3,            // and at most this many percent
+  fuelDensityKgPerLiter: 0.8,     // 1 liter of jet fuel weighs about 0.8 kg
+  landingFeePerAirportSize: 300,   // $ per airport size point (sizes are 1 to 5)
+  landingFeePerSeat: 6,            // $ per seat on the plane
+  maxDemandPerDay: 3000,    // passengers per day each way between two size-10 airports
+  demandSteepness: 2.6,     // higher = smaller airports get much less demand
+  demandPoolDays: 2,        // waiting passengers are kept for up to this many days
+  resaleFraction: 0.85,      // a plane sells for this share of its purchase price
+
+  // ---------- Aircraft market ----------
+  usedListingsPerModel: 3,        // about this many used planes for sale per model at any time
+  usedListingDays: [7, 14],       // a listing stays for sale this many days (random), then disappears
+  usedPriceFloor: 0.15,           // a plane at the end of its cycle life is worth this share of the "young used" price
+  deliveryHours: {                // random delivery time, in hours
+    used:        [8, 36],
+    new:         [24, 72],
+    uncertified: [168, 336],      // in hours
+  },
+
+  // ---------- Maintenance ----------
+  wearPerFlightHour: 0.01,   // wear points (0 to 100) per flight hour
+  wearPerCycle: 0.02,        // wear points per flight (one pressurization cycle)
+  failurePerFlight: 0.003,   // chance of a technical fault after a flight, for an average plane in good shape
+  checkTolerance: 0.1,       // a check may be 10% overdue before the plane is grounded
+  overdueFailureFactor: 3,   // faults are this many times more likely while a check is overdue
+  ageCostFactor: 1,          // at the end of its pressurization life a plane needs this much extra (1 = twice as much)
+};
+
+// Demand on a route is split over these cabin classes (the shares add up to 1).
+// seatSpace: how much cabin space one seat takes, in economy seats.
+// priceFactor: the ticket price compared with the economy price.
+const DEMAND_CLASSES = [
+  { id: "economy",  name: "Economy",         share: 0.60, seatSpace: 1,   priceFactor: 1   },
+  { id: "premium",  name: "Premium economy", share: 0.25, seatSpace: 1.5, priceFactor: 1.6 },
+  { id: "business", name: "Business",        share: 0.10, seatSpace: 2.5, priceFactor: 3   },
+  { id: "first",    name: "First",           share: 0.05, seatSpace: 4,   priceFactor: 5   },
+];
+
+// Used for any maintenance value you have not filled in for a model.
+// hours / flights = check interval, cost = share of the plane's price, downtime = hours out of service.
+const MAINTENANCE_DEFAULTS = {
+  "Turboprop": {
+    cycleLimit: 70000,
+    a: { hours: 500,   flights: 600,   cost: 0.015, downtime: 8 },
+    c: { hours: 5000,  flights: 6000,  cost: 0.12,  downtime: 168 },
+    d: { hours: 20000, flights: 24000, cost: 0.35,  downtime: 720 },
+  },
+  "Regional jet": {
+    cycleLimit: 60000,
+    a: { hours: 600,   flights: 450,   cost: 0.015, downtime: 8 },
+    c: { hours: 6000,  flights: 4500,  cost: 0.12,  downtime: 168 },
+    d: { hours: 24000, flights: 18000, cost: 0.35,  downtime: 720 },
+  },
+  "Narrowbody": {
+    cycleLimit: 60000,
+    a: { hours: 750,   flights: 500,   cost: 0.02,  downtime: 10 },
+    c: { hours: 7500,  flights: 5000,  cost: 0.15,  downtime: 168 },
+    d: { hours: 30000, flights: 20000, cost: 0.38,  downtime: 720 },
+  },
+  "Widebody": {
+    cycleLimit: 40000,
+    a: { hours: 800,   flights: 200,   cost: 0.02,  downtime: 16 },
+    c: { hours: 8000,  flights: 2000,  cost: 0.15,  downtime: 336 },
+    d: { hours: 36000, flights: 9000,  cost: 0.38,  downtime: 1080 },
+  },
+};
+
+// The kinds of unscheduled repair. chance = how often, costFraction = share of the plane's price.
+const REPAIR_KINDS = [
+  { name: "minor",    chance: 0.75, costFraction: 0.01, downtimeHours: 2 },
+  { name: "moderate", chance: 0.20, costFraction: 0.04, downtimeHours: 12 },
+  { name: "major",    chance: 0.05, costFraction: 0.15, downtimeHours: 72 },
+];
+
+// Planes you can buy in the shop
+const PLANE_MODELS = [
+  { id: "AT42", name: "ATR 42-200",       manufacturer: "ATR",     category: "Turboprop",    seats: 48,  speedKmh: 495, price: 30000,  rangeKm: 890,  minRunwayM: 1040, fuelBurnKgPerHour: 560 },
+  { id: "AT43", name: "ATR 42-300",       manufacturer: "ATR",     category: "Turboprop",    seats: 48,  speedKmh: 495, price: 30000,  rangeKm: 870,  minRunwayM: 1090, fuelBurnKgPerHour: 570 },
+  { id: "AT47", name: "ATR 42-320",       manufacturer: "ATR",     category: "Turboprop",    seats: 48,  speedKmh: 500, price: 30000,  rangeKm: 850,  minRunwayM: 1040, fuelBurnKgPerHour: 580 },
+  { id: "AT44", name: "ATR 42-400",       manufacturer: "ATR",     category: "Turboprop",    seats: 48,  speedKmh: 490, price: 30000,  rangeKm: 1470,  minRunwayM: 1130, fuelBurnKgPerHour: 580 },
+  { id: "AT45", name: "ATR 42-500",       manufacturer: "ATR",     category: "Turboprop",    seats: 48,  speedKmh: 556, price: 30000,  rangeKm: 1330,  minRunwayM: 1170, fuelBurnKgPerHour: 770 },
+  { id: "AT46", name: "ATR 42-600",       manufacturer: "ATR",     category: "Turboprop",    seats: 48,  speedKmh: 556, price: 30000,  rangeKm: 1330,  minRunwayM: 1110, fuelBurnKgPerHour: 750 },
+
+  { id: "AT72", name: "ATR 72-200",       manufacturer: "ATR",     category: "Turboprop",    seats: 74,  speedKmh: 517, price: 40000,  rangeKm: 1610,  minRunwayM: 1410, fuelBurnKgPerHour: 720 },
+  { id: "AT73", name: "ATR 72-210",       manufacturer: "ATR",     category: "Turboprop",    seats: 74,  speedKmh: 515, price: 40000,  rangeKm: 1480,  minRunwayM: 1210, fuelBurnKgPerHour: 760 },
+  { id: "AT75", name: "ATR 72-500",       manufacturer: "ATR",     category: "Turboprop",    seats: 74,  speedKmh: 510, price: 40000,  rangeKm: 1430,  minRunwayM: 1290, fuelBurnKgPerHour: 760 },
+  { id: "AT76", name: "ATR 72-600",       manufacturer: "ATR",     category: "Turboprop",    seats: 74,  speedKmh: 500, price: 40000,  rangeKm: 1340,  minRunwayM: 1330, fuelBurnKgPerHour: 650 },
+
+
+  { id: "BCS1", name: "Airbus A220-100",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 127, speedKmh: 829, price: 120000, rangeKm: 6670,  minRunwayM: 1500, fuelBurnKgPerHour: 1700 },
+  { id: "BCS3", name: "Airbus A220-300",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 149, speedKmh: 829, price: 120000, rangeKm: 6300,  minRunwayM: 2100, fuelBurnKgPerHour: 2000 },
+
+  { id: "A30B", name: "Airbus A300 B2-100",  manufacturer: "Airbus",  category: "Widebody",     seats: 345, speedKmh: 847, price: 300000, rangeKm: 3100, minRunwayM: 1750, fuelBurnKgPerHour: 6200 },
+  { id: "A30C", name: "Airbus A300 B2-200",  manufacturer: "Airbus",  category: "Widebody",     seats: 345, speedKmh: 847, price: 300000, rangeKm: 3250, minRunwayM: 1850, fuelBurnKgPerHour: 6250 },
+  { id: "A30D", name: "Airbus A300 B2-320",  manufacturer: "Airbus",  category: "Widebody",     seats: 345, speedKmh: 847, price: 300000, rangeKm: 3250, minRunwayM: 1850, fuelBurnKgPerHour: 6250 },
+  { id: "A30E", name: "Airbus A300 B4-100",  manufacturer: "Airbus",  category: "Widebody",     seats: 345, speedKmh: 847, price: 300000, rangeKm: 4900, minRunwayM: 2250, fuelBurnKgPerHour: 6400 },
+  { id: "A30G", name: "Airbus A300 B4-200",  manufacturer: "Airbus",  category: "Widebody",     seats: 345, speedKmh: 850, price: 300000, rangeKm: 5300, minRunwayM: 2400, fuelBurnKgPerHour: 6500 },
+  { id: "A306", name: "Airbus A300-600",     manufacturer: "Airbus",  category: "Widebody",     seats: 361, speedKmh: 845, price: 300000, rangeKm: 6600, minRunwayM: 2240, fuelBurnKgPerHour: 5900 },
+  { id: "A308", name: "Airbus A300-600R",    manufacturer: "Airbus",  category: "Widebody",     seats: 361, speedKmh: 880, price: 300000, rangeKm: 7400, minRunwayM: 2380, fuelBurnKgPerHour: 6100 },
+
+  { id: "A312", name: "Airbus A310-200",     manufacturer: "Airbus",  category: "Widebody",     seats: 279, speedKmh: 860, price: 300000, rangeKm: 6600, minRunwayM: 1950, fuelBurnKgPerHour: 5000 },
+  { id: "A313", name: "Airbus A310-300",     manufacturer: "Airbus",  category: "Widebody",     seats: 279, speedKmh: 860, price: 300000, rangeKm: 8200, minRunwayM: 2400, fuelBurnKgPerHour: 5200 },
+
+  { id: "A318", name: "Airbus A318-100",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 136, speedKmh: 829, price: 120000, rangeKm: 5740,  minRunwayM: 1780, fuelBurnKgPerHour: 2300 },
+  { id: "A319", name: "Airbus A319-100",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 160, speedKmh: 829, price: 120000, rangeKm: 6850,  minRunwayM: 1950, fuelBurnKgPerHour: 2500 },
+  { id: "A322", name: "Airbus A319-100LR", manufacturer: "Airbus",  category: "Narrowbody",   seats: 160, speedKmh: 829, price: 120000, rangeKm: 8300,  minRunwayM: 2100, fuelBurnKgPerHour: 2650 },
+  { id: "A320", name: "Airbus A320-200",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 180, speedKmh: 829, price: 120000, rangeKm: 6150,  minRunwayM: 2100, fuelBurnKgPerHour: 2500 },
+  { id: "A321", name: "Airbus A321-100",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 220, speedKmh: 829, price: 120000, rangeKm: 4400,  minRunwayM: 2180, fuelBurnKgPerHour: 2900 },
+  { id: "A323", name: "Airbus A321-200",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 220, speedKmh: 829, price: 120000, rangeKm: 5900,  minRunwayM: 2400, fuelBurnKgPerHour: 2500 },
+
+  { id: "A19N", name: "Airbus A319neo",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 160, speedKmh: 833, price: 150000, rangeKm: 6700,  minRunwayM: 1950, fuelBurnKgPerHour: 2020 },
+  { id: "A20N", name: "Airbus A320neo",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 180, speedKmh: 833, price: 150000, rangeKm: 6400,  minRunwayM: 2050, fuelBurnKgPerHour: 2100 },
+  { id: "A21N", name: "Airbus A321neo",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 220, speedKmh: 833, price: 150000, rangeKm: 6500,  minRunwayM: 2350, fuelBurnKgPerHour: 2300 },
+  { id: "A22N", name: "Airbus A321LR",    manufacturer: "Airbus",  category: "Narrowbody",   seats: 206, speedKmh: 833, price: 150000, rangeKm: 7400,  minRunwayM: 2500, fuelBurnKgPerHour: 2350 },
+  { id: "A23N", name: "Airbus A321XLR",   manufacturer: "Airbus",  category: "Narrowbody",   seats: 220, speedKmh: 833, price: 150000, rangeKm: 8700,  minRunwayM: 2550, fuelBurnKgPerHour: 2400 },
+
+  { id: "A332", name: "Airbus A330-200",  manufacturer: "Airbus",  category: "Widebody",     seats: 406, speedKmh: 871, price: 300000, rangeKm: 13200, minRunwayM: 2750, fuelBurnKgPerHour: 5900 },
+  { id: "A333", name: "Airbus A330-300",  manufacturer: "Airbus",  category: "Widebody",     seats: 440, speedKmh: 871, price: 300000, rangeKm: 11700, minRunwayM: 2850, fuelBurnKgPerHour: 6000 },
+  { id: "A338", name: "Airbus A330-800",  manufacturer: "Airbus",  category: "Widebody",     seats: 406, speedKmh: 895, price: 300000, rangeKm: 15000, minRunwayM: 2800, fuelBurnKgPerHour: 4950 },
+  { id: "A339", name: "Airbus A330-900",  manufacturer: "Airbus",  category: "Widebody",     seats: 465, speedKmh: 895, price: 300000, rangeKm: 13000, minRunwayM: 3000, fuelBurnKgPerHour: 5150 },
+
+  { id: "A342", name: "Airbus A340-200",  manufacturer: "Airbus",  category: "Widebody",     seats: 375, speedKmh: 885, price: 300000, rangeKm: 13700, minRunwayM: 2900, fuelBurnKgPerHour: 6800 },
+  { id: "A343", name: "Airbus A340-300",  manufacturer: "Airbus",  category: "Widebody",     seats: 440, speedKmh: 880, price: 300000, rangeKm: 12400, minRunwayM: 3000, fuelBurnKgPerHour: 7000 },
+  { id: "A345", name: "Airbus A340-500",  manufacturer: "Airbus",  category: "Widebody",     seats: 375, speedKmh: 890, price: 300000, rangeKm: 16000, minRunwayM: 3100, fuelBurnKgPerHour: 8600 },
+  { id: "A346", name: "Airbus A340-600",  manufacturer: "Airbus",  category: "Widebody",     seats: 440, speedKmh: 890, price: 300000, rangeKm: 13900, minRunwayM: 3200, fuelBurnKgPerHour: 9000 },
+
+  { id: "A359", name: "Airbus A350-900",            manufacturer: "Airbus",  category: "Widebody",     seats: 352, speedKmh: 903, price: 300000, rangeKm: 15000, minRunwayM: 2700, fuelBurnKgPerHour: 5600 },
+  { id: "A351", name: "Airbus A350-900 Regional",   manufacturer: "Airbus",  category: "Widebody",     seats: 400, speedKmh: 903, price: 300000, rangeKm: 12600, minRunwayM: 2350, fuelBurnKgPerHour: 5300 },
+  { id: "A352", name: "Airbus A350-900ULR",         manufacturer: "Airbus",  category: "Widebody",     seats: 200, speedKmh: 903, price: 300000, rangeKm: 18000, minRunwayM: 2650, fuelBurnKgPerHour: 5500 },
+  { id: "A35K", name: "Airbus A350-1000",           manufacturer: "Airbus",  category: "Widebody",     seats: 420, speedKmh: 903, price: 300000, rangeKm: 16000, minRunwayM: 2900, fuelBurnKgPerHour: 6300 },
+  { id: "A353", name: "Airbus A350-1000ULR",        manufacturer: "Airbus",  category: "Widebody",     seats: 240, speedKmh: 903, price: 300000, rangeKm: 18500, minRunwayM: 3100, fuelBurnKgPerHour: 6800 },
+
+  { id: "A388", name: "Airbus A380-800",  manufacturer: "Airbus",  category: "Widebody",     seats: 853, speedKmh: 910, price: 300000, rangeKm: 14800, minRunwayM: 3200, fuelBurnKgPerHour: 12500 },
+
+
+  { id: "B701", name: "Boeing 707-120",    manufacturer: "Boeing",  category: "Narrowbody",   seats: 174, speedKmh: 885, price: 120000, rangeKm: 5750,  minRunwayM: 3050, fuelBurnKgPerHour: 7300 },
+  { id: "B703", name: "Boeing 707-320",    manufacturer: "Boeing",  category: "Narrowbody",   seats: 189, speedKmh: 885, price: 120000, rangeKm: 6940,  minRunwayM: 3200, fuelBurnKgPerHour: 7100 },
+  { id: "B704", name: "Boeing 707-420",    manufacturer: "Boeing",  category: "Narrowbody",   seats: 189, speedKmh: 885, price: 120000, rangeKm: 7370,  minRunwayM: 3200, fuelBurnKgPerHour: 6960 },
+  { id: "B705", name: "Boeing 707-320B",   manufacturer: "Boeing",  category: "Narrowbody",   seats: 192, speedKmh: 886, price: 120000, rangeKm: 9260,  minRunwayM: 3050, fuelBurnKgPerHour: 6540 },
+  { id: "B706", name: "Boeing 707-320C",   manufacturer: "Boeing",  category: "Narrowbody",   seats: 194, speedKmh: 886, price: 120000, rangeKm: 9020,  minRunwayM: 3240, fuelBurnKgPerHour: 6400 },
+
+  { id: "B712", name: "Boeing 717-200",   manufacturer: "Boeing",  category: "Narrowbody",   seats: 117, speedKmh: 811, price: 120000, rangeKm: 2645,  minRunwayM: 1750, fuelBurnKgPerHour: 2050 },
+
+  { id: "B720", name: "Boeing 720",       manufacturer: "Boeing",  category: "Narrowbody",   seats: 149, speedKmh: 880, price: 120000, rangeKm: 5200,  minRunwayM: 2600, fuelBurnKgPerHour: 6170 },
+
+  { id: "B721", name: "Boeing 727-100",            manufacturer: "Boeing",  category: "Narrowbody",   seats: 125, speedKmh: 917, price: 120000, rangeKm: 4170,  minRunwayM: 2500, fuelBurnKgPerHour: 4200 },
+  { id: "B722", name: "Boeing 727-200",            manufacturer: "Boeing",  category: "Narrowbody",   seats: 155, speedKmh: 865, price: 120000, rangeKm: 3500,  minRunwayM: 2600, fuelBurnKgPerHour: 4500 },
+  { id: "B723", name: "Boeing 727-200 Advanced",   manufacturer: "Boeing",  category: "Narrowbody",   seats: 155, speedKmh: 865, price: 120000, rangeKm: 4390,  minRunwayM: 3080, fuelBurnKgPerHour: 4800 },
+
+  { id: "B731", name: "Boeing 737-100",     manufacturer: "Boeing",  category: "Narrowbody",   seats: 115, speedKmh: 782, price: 120000, rangeKm: 2850,  minRunwayM: 1800, fuelBurnKgPerHour: 2700 },
+  { id: "B732", name: "Boeing 737-200",     manufacturer: "Boeing",  category: "Narrowbody",   seats: 132, speedKmh: 782, price: 120000, rangeKm: 3440,  minRunwayM: 2100, fuelBurnKgPerHour: 2500 },
+  { id: "B733", name: "Boeing 737-300",     manufacturer: "Boeing",  category: "Narrowbody",   seats: 145, speedKmh: 794, price: 120000, rangeKm: 4175,  minRunwayM: 2286, fuelBurnKgPerHour: 2450 },
+  { id: "B734", name: "Boeing 737-400",     manufacturer: "Boeing",  category: "Narrowbody",   seats: 189, speedKmh: 794, price: 120000, rangeKm: 3815,  minRunwayM: 2649, fuelBurnKgPerHour: 2650 },
+  { id: "B735", name: "Boeing 737-500",     manufacturer: "Boeing",  category: "Narrowbody",   seats: 132, speedKmh: 794, price: 120000, rangeKm: 4400,  minRunwayM: 2630, fuelBurnKgPerHour: 2400 },
+  { id: "B736", name: "Boeing 737-600",     manufacturer: "Boeing",  category: "Narrowbody",   seats: 130, speedKmh: 839, price: 120000, rangeKm: 5650,  minRunwayM: 1878, fuelBurnKgPerHour: 2200 },
+  { id: "B737", name: "Boeing 737-700",     manufacturer: "Boeing",  category: "Narrowbody",   seats: 149, speedKmh: 839, price: 120000, rangeKm: 5570,  minRunwayM: 2040, fuelBurnKgPerHour: 2250 },
+  { id: "B738", name: "Boeing 737-800",     manufacturer: "Boeing",  category: "Narrowbody",   seats: 189, speedKmh: 842, price: 120000, rangeKm: 5400,  minRunwayM: 2316, fuelBurnKgPerHour: 2250 },
+  { id: "B739", name: "Boeing 737-900",     manufacturer: "Boeing",  category: "Narrowbody",   seats: 189, speedKmh: 842, price: 120000, rangeKm: 5080,  minRunwayM: 2300, fuelBurnKgPerHour: 2350 },
+  { id: "B73A", name: "Boeing 737-900ER",   manufacturer: "Boeing",  category: "Narrowbody",   seats: 215, speedKmh: 842, price: 120000, rangeKm: 5460,  minRunwayM: 2987, fuelBurnKgPerHour: 2500 },
+
+  { id: "B37M", name: "Boeing 737 MAX 7",        manufacturer: "Boeing",  category: "Narrowbody",   seats: 172, speedKmh: 839, price: 120000, rangeKm: 7040,  minRunwayM: 2100, fuelBurnKgPerHour: 1950 },
+  { id: "B38M", name: "Boeing 737 MAX 8",        manufacturer: "Boeing",  category: "Narrowbody",   seats: 189, speedKmh: 839, price: 120000, rangeKm: 6570,  minRunwayM: 2300, fuelBurnKgPerHour: 2100 },
+  { id: "B3AM", name: "Boeing 737 MAX 8-200",    manufacturer: "Boeing",  category: "Narrowbody",   seats: 195, speedKmh: 839, price: 120000, rangeKm: 6250,  minRunwayM: 2300, fuelBurnKgPerHour: 2150 },
+  { id: "B39M", name: "Boeing 737 MAX 9",        manufacturer: "Boeing",  category: "Narrowbody",   seats: 212, speedKmh: 839, price: 120000, rangeKm: 6110,  minRunwayM: 2600, fuelBurnKgPerHour: 2250 },
+  { id: "B3XM", name: "Boeing 737 MAX 10",       manufacturer: "Boeing",  category: "Narrowbody",   seats: 224, speedKmh: 839, price: 120000, rangeKm: 5740,  minRunwayM: 2750, fuelBurnKgPerHour: 2350 },
+
+
+  { id: "B741", name: "Boeing 747-100",     manufacturer: "Boeing",  category: "Widebody",     seats: 480, speedKmh: 895, price: 250000, rangeKm: 8560,  minRunwayM: 3190, fuelBurnKgPerHour: 11000 },
+  { id: "B74A", name: "Boeing 747-100SR",   manufacturer: "Boeing",  category: "Widebody",     seats: 550, speedKmh: 895, price: 250000, rangeKm: 4070,  minRunwayM: 2800, fuelBurnKgPerHour: 10500 },
+  { id: "B74B", name: "Boeing 747-100B",    manufacturer: "Boeing",  category: "Widebody",     seats: 480, speedKmh: 895, price: 250000, rangeKm: 9260,  minRunwayM: 3250, fuelBurnKgPerHour: 11200 },
+  { id: "B74C", name: "Boeing 747SP",       manufacturer: "Boeing",  category: "Widebody",     seats: 400, speedKmh: 914, price: 250000, rangeKm: 10800, minRunwayM: 2820, fuelBurnKgPerHour: 9800 },
+  { id: "B742", name: "Boeing 747-200",     manufacturer: "Boeing",  category: "Widebody",     seats: 500, speedKmh: 895, price: 250000, rangeKm: 11300, minRunwayM: 3338, fuelBurnKgPerHour: 10500 },
+  { id: "B74D", name: "Boeing 747-200B",    manufacturer: "Boeing",  category: "Widebody",     seats: 480, speedKmh: 900, price: 250000, rangeKm: 12150, minRunwayM: 3300, fuelBurnKgPerHour: 10700 },
+  { id: "B743", name: "Boeing 747-300",     manufacturer: "Boeing",  category: "Widebody",     seats: 608, speedKmh: 900, price: 250000, rangeKm: 11720, minRunwayM: 3320, fuelBurnKgPerHour: 11300 },
+  { id: "B744", name: "Boeing 747-400",     manufacturer: "Boeing",  category: "Widebody",     seats: 660, speedKmh: 907, price: 250000, rangeKm: 13490, minRunwayM: 2955, fuelBurnKgPerHour: 10230 },
+  { id: "B74E", name: "Boeing 747-400D",    manufacturer: "Boeing",  category: "Widebody",     seats: 660, speedKmh: 900, price: 250000, rangeKm: 4630,  minRunwayM: 2600, fuelBurnKgPerHour: 10000 },
+  { id: "B748", name: "Boeing 747-8I",      manufacturer: "Boeing",  category: "Widebody",     seats: 605, speedKmh: 907, price: 250000, rangeKm: 14320, minRunwayM: 3190, fuelBurnKgPerHour: 9600 },
+
+ 
+  { id: "B752", name: "Boeing 757-200",       manufacturer: "Boeing",  category: "Narrowbody",  seats: 228, speedKmh: 850, price: 120000, rangeKm: 7222,   minRunwayM: 2010, fuelBurnKgPerHour: 3300 },
+  { id: "B753", name: "Boeing 757-300",       manufacturer: "Boeing",  category: "Narrowbody",  seats: 289, speedKmh: 850, price: 120000, rangeKm: 6290,   minRunwayM: 2600, fuelBurnKgPerHour: 3650 },
+
+  { id: "B762", name: "Boeing 767-200",       manufacturer: "Boeing",  category: "Widebody",    seats: 255, speedKmh: 851, price: 120000, rangeKm: 7200,   minRunwayM: 1980, fuelBurnKgPerHour: 4300 },
+  { id: "B76A", name: "Boeing 767-200ER",     manufacturer: "Boeing",  category: "Widebody",    seats: 255, speedKmh: 851, price: 120000, rangeKm: 12220,  minRunwayM: 2450, fuelBurnKgPerHour: 4400 },
+  { id: "B763", name: "Boeing 767-300",       manufacturer: "Boeing",  category: "Widebody",    seats: 350, speedKmh: 851, price: 120000, rangeKm: 7200,   minRunwayM: 2400, fuelBurnKgPerHour: 4800 },
+  { id: "B76B", name: "Boeing 767-300ER",     manufacturer: "Boeing",  category: "Widebody",    seats: 350, speedKmh: 851, price: 120000, rangeKm: 11070,  minRunwayM: 2650, fuelBurnKgPerHour: 4900 },
+  { id: "B764", name: "Boeing 767-400ER",     manufacturer: "Boeing",  category: "Widebody",    seats: 402, speedKmh: 850, price: 120000, rangeKm: 10415,  minRunwayM: 2900, fuelBurnKgPerHour: 5100 },
+
+  { id: "B772", name: "Boeing 777-200",        manufacturer: "Boeing",  category: "Widebody",    seats: 440, speedKmh: 893, price: 120000, rangeKm: 9700,    minRunwayM: 2450, fuelBurnKgPerHour: 6200 },
+  { id: "B77A", name: "Boeing 777-200ER",      manufacturer: "Boeing",  category: "Widebody",    seats: 440, speedKmh: 893, price: 120000, rangeKm: 13080,   minRunwayM: 3100, fuelBurnKgPerHour: 6400 },
+  { id: "B77B", name: "Boeing 777-200LR",      manufacturer: "Boeing",  category: "Widebody",    seats: 440, speedKmh: 893, price: 120000, rangeKm: 15840,   minRunwayM: 3200, fuelBurnKgPerHour: 6600 },
+
+  { id: "B773", name: "Boeing 777-300",        manufacturer: "Boeing",  category: "Widebody",    seats: 550, speedKmh: 893, price: 120000, rangeKm: 11130,   minRunwayM: 2900, fuelBurnKgPerHour: 7000 },
+  { id: "B77C", name: "Boeing 777-300ER",      manufacturer: "Boeing",  category: "Widebody",    seats: 550, speedKmh: 893, price: 120000, rangeKm: 13650,   minRunwayM: 3050, fuelBurnKgPerHour: 7200 },
+
+  { id: "B778", name: "Boeing 777-8X",      manufacturer: "Boeing",  category: "Widebody",       seats: 426, speedKmh: 895, price: 120000, rangeKm: 16190,   minRunwayM: 2850, fuelBurnKgPerHour: 6100 },
+  { id: "B779", name: "Boeing 777-9X",      manufacturer: "Boeing",  category: "Widebody",       seats: 475, speedKmh: 895, price: 120000, rangeKm: 13500,   minRunwayM: 3050, fuelBurnKgPerHour: 6300 },
+
+  { id: "B788", name: "Boeing 787-8",      manufacturer: "Boeing",  category: "Widebody",     seats: 359, speedKmh: 903, price: 250000, rangeKm: 14820, minRunwayM: 2500, fuelBurnKgPerHour: 4800 },
+  { id: "B789", name: "Boeing 787-9",      manufacturer: "Boeing",  category: "Widebody",     seats: 402, speedKmh: 903, price: 250000, rangeKm: 15110, minRunwayM: 2700, fuelBurnKgPerHour: 5100 },
+  { id: "B78X", name: "Boeing 787-10",     manufacturer: "Boeing",  category: "Widebody",     seats: 434, speedKmh: 903, price: 250000, rangeKm: 13890, minRunwayM: 2900, fuelBurnKgPerHour: 5400 },
+  
+
+  { id: "xxxx", name: "crj",        manufacturer: "crj", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+
+  { id: "xxxx", name: "bae",        manufacturer: "bae", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+
+  { id: "xxxx", name: "cessna",        manufacturer: "cessna", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+
+
+  { id: "DH6A", name: "DHC 6-100",        manufacturer: "De Havilland Canada", category: "Turboprop", seats: 19, speedKmh: 278, price: 40000, rangeKm: 1435, minRunwayM: 366,  fuelBurnKgPerHour: 220 },
+  { id: "DH6B", name: "DHC 6-200",        manufacturer: "De Havilland Canada", category: "Turboprop", seats: 19, speedKmh: 278, price: 40000, rangeKm: 1435, minRunwayM: 366,  fuelBurnKgPerHour: 220 },
+  { id: "DH6C", name: "DHC 6-300",        manufacturer: "De Havilland Canada", category: "Turboprop", seats: 19, speedKmh: 295, price: 40000, rangeKm: 1427, minRunwayM: 366,  fuelBurnKgPerHour: 230 },
+  { id: "DH6D", name: "DHC 6-400",        manufacturer: "De Havilland Canada", category: "Turboprop", seats: 19, speedKmh: 295, price: 40000, rangeKm: 1443, minRunwayM: 366,  fuelBurnKgPerHour: 227 },
+
+  { id: "DH7A", name: "DHC 7-100",        manufacturer: "De Havilland Canada", category: "Turboprop", seats: 50, speedKmh: 400, price: 40000, rangeKm: 1280, minRunwayM: 689,  fuelBurnKgPerHour: 800 },
+  { id: "DH7B", name: "DHC 7-150",        manufacturer: "De Havilland Canada", category: "Turboprop", seats: 50, speedKmh: 405, price: 40000, rangeKm: 2165, minRunwayM: 730,  fuelBurnKgPerHour: 820 },
+
+  { id: "DH8A", name: "Dash 8 100",        manufacturer: "De Havilland Canada", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+  { id: "DH8E", name: "Dash 8 Q100",       manufacturer: "De Havilland Canada", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+  { id: "DH8B", name: "Dash 8 Q200",       manufacturer: "De Havilland Canada", category: "Turboprop", seats: 40, speedKmh: 540, price: 40000, rangeKm: 1800, minRunwayM: 1000, fuelBurnKgPerHour: 500 },
+  { id: "DH8C", name: "Dash 8 Q300",       manufacturer: "De Havilland Canada", category: "Turboprop", seats: 56, speedKmh: 530, price: 40000, rangeKm: 1600, minRunwayM: 1200, fuelBurnKgPerHour: 580 },
+  { id: "DH8D", name: "Dash 8 Q400",       manufacturer: "De Havilland Canada", category: "Turboprop", seats: 86, speedKmh: 655, price: 40000, rangeKm: 1600, minRunwayM: 1300, fuelBurnKgPerHour: 950 },
+
+
+  { id: "E110", name: "Embraer EMB 110",        manufacturer: "Embraer", category: "Turboprop", seats: 12, speedKmh: 350, price: 40000, rangeKm: 1800, minRunwayM: 550,  fuelBurnKgPerHour: 280 },
+  { id: "E111", name: "Embraer EMB 110C",       manufacturer: "Embraer", category: "Turboprop", seats: 15, speedKmh: 350, price: 40000, rangeKm: 1800, minRunwayM: 550,  fuelBurnKgPerHour: 280 },
+  { id: "E112", name: "Embraer EMB 110P",       manufacturer: "Embraer", category: "Turboprop", seats: 18, speedKmh: 345, price: 40000, rangeKm: 2000, minRunwayM: 800,  fuelBurnKgPerHour: 300 },
+  { id: "E113", name: "Embraer EMB 110P2/41",   manufacturer: "Embraer", category: "Turboprop", seats: 21, speedKmh: 355, price: 40000, rangeKm: 1960, minRunwayM: 950,  fuelBurnKgPerHour: 305 },
+
+  { id: "E120", name: "Embraer EMB 120",        manufacturer: "Embraer", category: "Turboprop", seats: 30, speedKmh: 490, price: 40000, rangeKm: 920,  minRunwayM: 1400,  fuelBurnKgPerHour: 500 },
+  { id: "E121", name: "Embraer EMB 120ER",      manufacturer: "Embraer", category: "Turboprop", seats: 30, speedKmh: 515, price: 40000, rangeKm: 1480, minRunwayM: 1560,  fuelBurnKgPerHour: 510 },
+
+  { id: "E135", name: "Embraer ERJ135ER",     manufacturer: "Embraer", category: "Regional jet", seats: 37,  speedKmh: 790, price: 70000,  rangeKm: 2400,  minRunwayM: 1600, fuelBurnKgPerHour: 880 },
+  { id: "E136", name: "Embraer ERJ135LR",     manufacturer: "Embraer", category: "Regional jet", seats: 37,  speedKmh: 790, price: 70000,  rangeKm: 3240,  minRunwayM: 1750, fuelBurnKgPerHour: 920 },
+  
+  { id: "E140", name: "Embraer ERJ140ER",     manufacturer: "Embraer", category: "Regional jet", seats: 44,  speedKmh: 790, price: 70000,  rangeKm: 2315,  minRunwayM: 1900, fuelBurnKgPerHour: 900 },
+  { id: "E141", name: "Embraer ERJ140LR",     manufacturer: "Embraer", category: "Regional jet", seats: 44,  speedKmh: 790, price: 70000,  rangeKm: 3050,  minRunwayM: 1650, fuelBurnKgPerHour: 950 },
+  
+  { id: "E145", name: "Embraer ERJ145EU",     manufacturer: "Embraer", category: "Regional jet", seats: 50,  speedKmh: 790, price: 70000,  rangeKm: 1900,  minRunwayM: 1600, fuelBurnKgPerHour: 970 },
+  { id: "E146", name: "Embraer ERJ145ER",     manufacturer: "Embraer", category: "Regional jet", seats: 50,  speedKmh: 790, price: 70000,  rangeKm: 2400,  minRunwayM: 1900, fuelBurnKgPerHour: 1000 },
+  { id: "E147", name: "Embraer ERJ145EP",     manufacturer: "Embraer", category: "Regional jet", seats: 50,  speedKmh: 790, price: 70000,  rangeKm: 2460,  minRunwayM: 2000, fuelBurnKgPerHour: 1050 },
+  { id: "E148", name: "Embraer ERJ145LR",     manufacturer: "Embraer", category: "Regional jet", seats: 50,  speedKmh: 790, price: 70000,  rangeKm: 2900,  minRunwayM: 2200, fuelBurnKgPerHour: 1100 },
+  { id: "E149", name: "Embraer ERJ145LU",     manufacturer: "Embraer", category: "Regional jet", seats: 50,  speedKmh: 790, price: 70000,  rangeKm: 2900,  minRunwayM: 2200, fuelBurnKgPerHour: 1100 },
+  { id: "E150", name: "Embraer ERJ145MP",     manufacturer: "Embraer", category: "Regional jet", seats: 50,  speedKmh: 790, price: 70000,  rangeKm: 2460,  minRunwayM: 2000, fuelBurnKgPerHour: 1050 },
+  { id: "E151", name: "Embraer ERJ145XR",     manufacturer: "Embraer", category: "Regional jet", seats: 50,  speedKmh: 790, price: 70000,  rangeKm: 3700,  minRunwayM: 2050, fuelBurnKgPerHour: 1100 },
+
+  { id: "E170", name: "Embraer E170STD",    manufacturer: "Embraer", category: "Regional jet", seats: 80,  speedKmh: 820, price: 70000,  rangeKm: 3330,  minRunwayM: 1480, fuelBurnKgPerHour: 1200 },
+  { id: "E171", name: "Embraer E170LR",     manufacturer: "Embraer", category: "Regional jet", seats: 80,  speedKmh: 820, price: 70000,  rangeKm: 3880,  minRunwayM: 1580, fuelBurnKgPerHour: 1250 },
+  { id: "E172", name: "Embraer E170SU",     manufacturer: "Embraer", category: "Regional jet", seats: 76,  speedKmh: 820, price: 70000,  rangeKm: 3900,  minRunwayM: 1580, fuelBurnKgPerHour: 1250 },
+  { id: "E173", name: "Embraer E170SE",     manufacturer: "Embraer", category: "Regional jet", seats: 70,  speedKmh: 825, price: 70000,  rangeKm: 3900,  minRunwayM: 1550, fuelBurnKgPerHour: 1250 },
+
+  { id: "E175", name: "Embraer E175STD",    manufacturer: "Embraer", category: "Regional jet", seats: 88,  speedKmh: 820, price: 70000,  rangeKm: 3330,  minRunwayM: 1600, fuelBurnKgPerHour: 1250 },
+  { id: "E176", name: "Embraer E175LR",     manufacturer: "Embraer", category: "Regional jet", seats: 88,  speedKmh: 820, price: 70000,  rangeKm: 3980,  minRunwayM: 1720, fuelBurnKgPerHour: 1300 },
+  { id: "E177", name: "Embraer E175SU",     manufacturer: "Embraer", category: "Regional jet", seats: 76,  speedKmh: 820, price: 70000,  rangeKm: 4000,  minRunwayM: 1720, fuelBurnKgPerHour: 1300 },
+  { id: "E178", name: "Embraer E175SC",     manufacturer: "Embraer", category: "Regional jet", seats: 70,  speedKmh: 820, price: 70000,  rangeKm: 4000,  minRunwayM: 1720, fuelBurnKgPerHour: 1300 },
+
+  { id: "E190", name: "Embraer E190STD",    manufacturer: "Embraer", category: "Regional jet", seats: 106,  speedKmh: 830, price: 70000,  rangeKm: 2330,  minRunwayM: 1600, fuelBurnKgPerHour: 1650 },
+  { id: "E191", name: "Embraer E190LR",     manufacturer: "Embraer", category: "Regional jet", seats: 106,  speedKmh: 830, price: 70000,  rangeKm: 4450,  minRunwayM: 1830, fuelBurnKgPerHour: 1700 },
+  { id: "E192", name: "Embraer E190AR",     manufacturer: "Embraer", category: "Regional jet", seats: 106,  speedKmh: 830, price: 70000,  rangeKm: 4530,  minRunwayM: 2000, fuelBurnKgPerHour: 1700 },
+
+  { id: "E195", name: "Embraer E195STD",    manufacturer: "Embraer", category: "Regional jet", seats: 122,  speedKmh: 830, price: 70000,  rangeKm: 2600,  minRunwayM: 1740, fuelBurnKgPerHour: 1700 },
+  { id: "E196", name: "Embraer E195LR",     manufacturer: "Embraer", category: "Regional jet", seats: 122,  speedKmh: 830, price: 70000,  rangeKm: 3700,  minRunwayM: 1990, fuelBurnKgPerHour: 1750 },
+  { id: "E197", name: "Embraer E195AR",     manufacturer: "Embraer", category: "Regional jet", seats: 122,  speedKmh: 830, price: 70000,  rangeKm: 4260,  minRunwayM: 2180, fuelBurnKgPerHour: 1750 },
+
+  { id: "E275", name: "Embraer E175-E2",  manufacturer: "Embraer", category: "Regional jet", seats: 90,  speedKmh: 833, price: 120000, rangeKm: 3730,  minRunwayM: 1740, fuelBurnKgPerHour: 1000 },
+  { id: "E290", name: "Embraer E190-E2",  manufacturer: "Embraer", category: "Regional jet", seats: 114, speedKmh: 833, price: 120000, rangeKm: 5270,  minRunwayM: 1650, fuelBurnKgPerHour: 1380 },
+  { id: "E295", name: "Embraer E195-E2",  manufacturer: "Embraer", category: "Regional jet", seats: 146, speedKmh: 833, price: 120000, rangeKm: 4550,  minRunwayM: 1800, fuelBurnKgPerHour: 1500 },
+
+
+];
+
+// Which models can be bought how, and for how much.
+//   status: "production"      = Buy New + Buy Used
+//           "outOfProduction" = Buy Used only
+//           "uncertified"     = Buy New only (long delivery)
+//   priceNew:  price of a brand new plane
+//   priceUsed: price of a young used plane (older ones get cheaper automatically)
+// A model with no entry here counts as "production" and uses its old price field,
+// so the game keeps working while you fill this in.
+const MARKET = {
+  AT42: { status: "outOfProduction", priceUsed: 1500000 }, 
+  AT43: { status: "outOfProduction", priceUsed: 3500000 }, 
+  AT47: { status: "outOfProduction", priceUsed: 4000000 }, 
+  AT44: { status: "outOfProduction", priceUsed: 4500000 }, 
+  AT45: { status: "outOfProduction", priceUsed: 9700000 }, 
+  AT46: { status: "production",      priceNew: 21000000, priceUsed: 18000000 },  
+
+  AT72: { status: "outOfProduction", priceUsed: 3200000 }, 
+  AT73: { status: "outOfProduction", priceUsed: 4200000 }, 
+  AT75: { status: "outOfProduction", priceUsed: 11500000 }, 
+  AT76: { status: "production",      priceNew: 26000000, priceUsed: 19000000 },
+
+  BCS1: { status: "production",      priceNew: 81000000, priceUsed: 38000000 },
+  BCS3: { status: "production",      priceNew: 91500000, priceUsed: 48000000 },
+
+  A30B: { status: "outOfProduction", priceUsed: 2500000 }, 
+  A30C: { status: "outOfProduction", priceUsed: 3000000 }, 
+  A30D: { status: "outOfProduction", priceUsed: 3500000 }, 
+  A30E: { status: "outOfProduction", priceUsed: 5500000 }, 
+  A30G: { status: "outOfProduction", priceUsed: 6000000 }, 
+  A306: { status: "outOfProduction", priceUsed: 8000000 }, 
+  A308: { status: "outOfProduction", priceUsed: 1500000 }, 
+
+  A312: { status: "outOfProduction", priceUsed: 3500000 }, 
+  A313: { status: "outOfProduction", priceUsed: 7500000 }, 
+
+  A318: { status: "outOfProduction", priceUsed: 12000000 }, 
+  A319: { status: "outOfProduction", priceUsed: 22000000 }, 
+  A322: { status: "outOfProduction", priceUsed: 16000000 }, 
+  A320: { status: "outOfProduction", priceUsed: 32000000 }, 
+  A321: { status: "outOfProduction", priceUsed: 8500000 }, 
+  A323: { status: "outOfProduction", priceUsed: 38500000 }, 
+
+  A19N: { status: "production",      priceNew: 101500000, priceUsed: 66000000 },
+  A20N: { status: "production",      priceNew: 110600000, priceUsed: 77000000 },
+  A21N: { status: "production",      priceNew: 129500000, priceUsed: 103000000 },
+  A22N: { status: "production",      priceNew: 134000000, priceUsed: 126000000 },
+  A23N: { status: "production",      priceNew: 142000000, priceUsed: 135000000 },
+
+  A332: { status: "outOfProduction",                      priceUsed: 66000000 }, 
+  A333: { status: "outOfProduction",                      priceUsed: 75000000 }, 
+  A338: { status: "production",      priceNew: 259900000, priceUsed: 170000000 },
+  A339: { status: "production",      priceNew: 296400000, priceUsed: 220000000 },
+
+  A342: { status: "outOfProduction",                      priceUsed: 18000000 }, 
+  A343: { status: "outOfProduction",                      priceUsed: 22000000 }, 
+  A345: { status: "outOfProduction",                      priceUsed: 42000000 }, 
+  A346: { status: "outOfProduction",                      priceUsed: 58000000 }, 
+
+  A359: { status: "production",      priceNew: 317400000, priceUsed: 270000000 },
+  A351: { status: "production",      priceNew: 317400000, priceUsed: 270000000 },
+  A352: { status: "production",      priceNew: 330000000, priceUsed: 300000000 },
+  A35K: { status: "production",      priceNew: 366500000, priceUsed: 330000000 },
+  A353: { status: "production",      priceNew: 380000000, priceUsed: 360000000 },
+
+  A388: { status: "outOfProduction", priceUsed: 250000000 },
+
+
+  B701: { status: "outOfProduction", priceUsed: 1200000 }, 
+  B703: { status: "outOfProduction", priceUsed: 1500000 }, 
+  B704: { status: "outOfProduction", priceUsed: 1800000 }, 
+  B705: { status: "outOfProduction", priceUsed: 2500000 }, 
+  B706: { status: "outOfProduction", priceUsed: 4500000 }, 
+
+  B712: { status: "outOfProduction", priceUsed: 8500000 }, 
+
+  B720: { status: "outOfProduction", priceUsed: 1200000 }, 
+
+  B721: { status: "outOfProduction", priceUsed: 1500000 }, 
+  B722: { status: "outOfProduction", priceUsed: 2200000 }, 
+  B723: { status: "outOfProduction", priceUsed: 5000000 }, 
+
+  B731: { status: "outOfProduction", priceUsed: 1000000 }, 
+  B732: { status: "outOfProduction", priceUsed: 2500000 }, 
+  B733: { status: "outOfProduction", priceUsed: 3500000 }, 
+  B734: { status: "outOfProduction", priceUsed: 5500000 }, 
+  B735: { status: "outOfProduction", priceUsed: 3400000 }, 
+  B736: { status: "outOfProduction", priceUsed: 8500000 }, 
+  B737: { status: "outOfProduction", priceUsed: 18000000 }, 
+  B738: { status: "outOfProduction", priceUsed: 85000000 }, 
+  B739: { status: "outOfProduction", priceUsed: 50000000 }, 
+  B73A: { status: "outOfProduction", priceUsed: 100000000 }, 
+
+  B37M: { status: "Production",      priceNew:  99700000,  priceUsed: 99000000 }, 
+  B38M: { status: "Production",      priceNew:  121600000, priceUsed: 117000000 }, 
+  B3AM: { status: "Production",      priceNew:  124800000, priceUsed: 121000000 }, 
+  B39M: { status: "Production",      priceNew:  128900000, priceUsed: 124000000 }, 
+  B3XM: { status: "uncertified",     priceNew:  134900000 },  
+
+  B741: { status: "outOfProduction", priceUsed: 2500000 }, 
+  B74A: { status: "outOfProduction", priceUsed: 2200000 }, 
+  B74B: { status: "outOfProduction", priceUsed: 2800000 }, 
+  B74C: { status: "outOfProduction", priceUsed: 3800000 }, 
+  B742: { status: "outOfProduction", priceUsed: 4800000 }, 
+  B74D: { status: "outOfProduction", priceUsed: 3500000 }, 
+  B743: { status: "outOfProduction", priceUsed: 4500000 }, 
+  B744: { status: "outOfProduction", priceUsed: 28000000 }, 
+  B74E: { status: "outOfProduction", priceUsed: 6000000 }, 
+  B748: { status: "outOfProduction", priceUsed: 100000000 }, 
+
+  B752: { status: "outOfProduction", priceUsed: 10000000 }, 
+  B753: { status: "outOfProduction", priceUsed: 11000000 }, 
+
+  B762: { status: "outOfProduction", priceUsed: 4500000 }, 
+  B76A: { status: "outOfProduction", priceUsed: 6500000 }, 
+  B763: { status: "outOfProduction", priceUsed: 5500000 }, 
+  B76B: { status: "outOfProduction", priceUsed: 12000000 }, 
+  B764: { status: "outOfProduction", priceUsed: 14000000 }, 
+
+  B772: { status: "outOfProduction", priceUsed: 8500000 }, 
+  B77A: { status: "outOfProduction", priceUsed: 4500000 }, 
+  B77B: { status: "outOfProduction", priceUsed: 6500000 }, 
+
+  B773: { status: "outOfProduction", priceUsed: 3500000 }, 
+  B77C: { status: "outOfProduction", priceUsed: 300000000 }, 
+
+  B778: { status: "uncertified",     priceNew: 410200000 },  
+  B779: { status: "uncertified",     priceNew: 442200000 },  
+
+  B788: { status: "Production",      priceNew:  248000000,  priceUsed: 245000000 }, 
+  B789: { status: "Production",      priceNew:  293000000,  priceUsed: 290000000 }, 
+  B78X: { status: "Production",      priceNew:  338000000,  priceUsed: 335000000 }, 
+
+
+  DH6A: { status: "outOfProduction", priceUsed: 1800000 }, 
+  DH6B: { status: "outOfProduction", priceUsed: 2200000 }, 
+  DH6C: { status: "outOfProduction", priceUsed: 4500000 }, 
+  DH6D: { status: "Production",      priceNew:  7250000, priceUsed: 6800000 }, 
+
+  DH7A: { status: "outOfProduction", priceUsed: 4000000 }, 
+  DH7B: { status: "outOfProduction", priceUsed: 5000000 }, 
+
+
+
+  // A318: { status: "outOfProduction", priceUsed: 0 },
+  // A20N: { status: "production",      priceNew: 0, priceUsed: 0 },
+  // B779: { status: "uncertified",     priceNew: 0 },   // needs its own line in PLANE_MODELS first
+};
+
+function marketInfo(model) {
+  const entry = MARKET[model.id] || {};
+  const status = entry.status || "production";
+  return {
+    status: status,
+    priceNew:  status === "outOfProduction" ? null : (entry.priceNew  ?? model.price),
+    priceUsed: status === "uncertified"     ? null : (entry.priceUsed ?? Math.round(model.price * 0.6)),
+  };
+}
+
+// Routes you start the game with (pairs of airport ICAO codes), for example ["ENGM", "ENBR"].
+// Empty means you start with no routes and open your own.
+const STARTER_ROUTES = [];
+
+// ---------- Map look ----------
+const MAP_STYLE = {
+  planeIcon: "✈️",               // any emoji or text character
+  planeSizesPx: [16, 22, 28, 36, 46],   // very small, small, medium, large, very large (the Settings slider). 28 = the old size
+  planeRotationOffsetDeg: -45,   // ✈️ usually points north-east. Change this if your plane points the wrong way.
+  keepRouteAfterLanding: true,   // true = the blue line stays until the next departure, false = it disappears when the plane lands
+  parkedStackOffsetPx: 0,   // 0 = parked planes sit exactly on top of each other. Try 3 for a slight stack.
+
+  // The planned route: thin gray dashed line
+  plannedLine: { color: "#7b7e82", weight: 3, opacity: 1.9, dashArray: "6 6" },
+
+  // The part of the route already flown: thin light blue line
+  flownLine: { color: "#17237d", weight: 4, opacity: 1 },
+
+  // The part of a ferry flight (no passengers) already flown: orange
+  ferryFlownLine: { color: "#e8a33d", weight: 2, opacity: 1 },
+};
+
+// ---------- Plane icons on the map ----------
+// assignIcon("file in icons/planes", [model ids that use it])
+const PLANE_ICONS = {};
+function assignIcon(file, ids) { ids.forEach(id => { PLANE_ICONS[id] = file; }); }
+
+assignIcon("ATR42.png", ["AT42", "AT43", "AT44", "AT45", "AT46", "AT47"])
+assignIcon("A320, A20N.png", ["A318", "A319", "A322", "A320", "A321", "A323", "A19N", "A20N", "A21N", "A22N", "A23N"]);
+
+// Which way your icons point: 0 = up. If they point right use -90, left 90, down 180.
+const PLANE_ICON_ROTATION_DEG = 0;
+
+// ---------- Production years (used aircraft can only be as old as the model really is) ----------
+// built(first delivery year, last delivery year or null if still produced, [model ids])
+const PRODUCTION_YEARS = {};
+function built(first, last, ids) { ids.forEach(id => { PRODUCTION_YEARS[id] = [first, last]; }); }
+
+// ATR
+built(1984, 1985, ["AT42"]);
+built(1985, 1996, ["AT43"]);
+built(1987, 1996, ["AT47"]);
+built(1995, 1996, ["AT44"]);
+built(1994, 2012, ["AT45"]);
+built(2010, null, ["AT46"]);
+
+built(1989, 1997, ["AT72"]);
+built(1992, 1998, ["AT73"]);
+built(1996, 2012, ["AT75"]);
+built(2009, null, ["AT76"]);
+
+// Airbus
+built(2016, null, ["BCS1", "BCS3"]);
+built(1973, 1980, ["A30B", "A30E"]);
+built(1976, 1980, ["A30C"]);
+built(1979, 1980, ["A30D"]);
+built(1980, 1984, ["A30G"]);
+built(1984, 1988, ["A306"]);
+built(1988, 2007, ["A308"]);
+built(1983, 1988, ["A312"]);
+built(1985, 1998, ["A313"]);
+built(2003, 2013, ["A318"]);
+built(1996, 2021, ["A319"]);
+built(2003, 2008, ["A322"]);
+built(1989, 2021, ["A320"]);
+built(1994, 2003, ["A321"]);
+built(1997, 2021, ["A323"]);
+built(2016, null, ["A20N"]);
+built(2017, null, ["A21N"]);
+built(2018, null, ["A22N"]);
+built(2019, null, ["A19N"]);
+built(2024, null, ["A23N"]);
+built(1998, 2019, ["A332"]);
+built(1993, 2020, ["A333"]);
+built(2020, null, ["A339"]);
+built(2018, null, ["A338"]);
+built(1993, 1997, ["A342"]);
+built(1993, 2008, ["A343"]);
+built(2003, 2012, ["A345"]);
+built(2002, 2010, ["A346"]);
+built(2014, null, ["A359"]);
+built(2018, null, ["A351"]);
+built(2018, 2018, ["A352"]);
+built(2018, null, ["A35K"]);
+built(2026, null, ["A353"]);
+built(2007, 2021, ["A388"]);
+
+// Boeing
+built(1958, 1960, ["B701"]);
+built(1959, 1963, ["B703"]);
+built(1960, 1963, ["B704"]);
+built(1962, 1975, ["B705"]);
+built(1963, 1978, ["B706"]);
+
+built(1999, 2006, ["B712"]);
+
+built(1960, 1967, ["B720"]);
+
+built(1963, 1972, ["B721"]);
+built(1967, 1972, ["B722"]);
+built(1972, 1984, ["B723"]);
+
+built(1967, 1969, ["B731"]);
+built(1967, 1988, ["B732"]);
+built(1984, 1999, ["B733"]);
+built(1988, 2000, ["B734"]);
+built(1990, 1999, ["B735"]);
+built(1998, 2020, ["B736"]);
+built(1998, 2020, ["B737"]);
+built(1998, 2020, ["B738"]);
+built(1998, 2020, ["B738"]);
+
+built(2026, null, ["B37M"]);
+built(2017, null, ["B38M"]);
+built(2021, null, ["B38A"]);
+built(2018, null, ["B39M"]);
+built(2026, null, ["B3XM"]);
+
+built(1970, 1976, ["B741"]);
+built(1973, 1985, ["B74A"]);
+built(1979, 1982, ["B74B"]);
+built(1976, 1989, ["B74C"]);
+built(1971, 1991, ["B742"]);
+built(1967, 1969, ["B741"]);
+built(1967, 1969, ["B741"]);
+built(1967, 1969, ["B741"]);
+built(1967, 1969, ["B741"]);
+built(1967, 1969, ["B741"]);
+
+built(1982, 2005, ["B752"]);
+built(1999, 2004, ["B753"]);
+
+built(1982, 1994, ["B762"]);
+built(1984, 2008, ["B76A"]);
+built(1986, 2001, ["B763"]);
+built(1988, 2014, ["B76B"]);
+built(2000, 2002, ["B764"]);
+
+built(1995, 2007, ["B772"]);
+built(1997, 2013, ["B77A"]);
+built(2006, 2021, ["B77B"]);
+built(1998, 2006, ["B773"]);
+built(2004, 2024, ["B77C"]);
+
+built(2026, null, ["B778"]);
+built(2026, null, ["B779"]);
+
+built(2011, null, ["B788"]);
+built(2014, null, ["B789"]);
+built(2018, null, ["B78X"]);
+
+
+// Bombardier
+
+
+// DHC 6
+built(1966, 1968, ["DH6A"]);
+built(1968, 1969, ["DH6B"]);
+built(1969, 1988, ["DH6C"]);
+built(2010, null, ["DH6D"]);
+
+// DHC 7
+built(1978, 1986, ["DH7A"]);
+built(1986, 1988, ["DH7B"]);
+
+// Dash 8
+built(1984, 2005, ["DH8A"]);
+built(1996, 2005, ["DH8E"]);
+built(1995, 2009, ["DH8B"]);
+built(1989, 2009, ["DH8C"]);
+built(2000, 2022, ["DH8D"]);
+
+// Embraer
+built(1973, 1990, ["E110"]);
+built(1973, 1976, ["E111"]);
+built(1974, 1978, ["E112"]);
+built(1980, 1990, ["E113"]);
+built(1985, 1993, ["E120"]);
+built(1993, 2001, ["E121"]);
+
+built(1999, 2013, ["E135"]);
+built(1999, 2013, ["E136"]);
+
+built(2001, 2003, ["E140"]);
+built(2001, 2003, ["E141"]);
+
+built(1996, 2013, ["E145"]);
+built(1997, 2005, ["E146"]);
+built(1998, 2006, ["E147"]);
+built(1998, 2016, ["E148"]);
+built(1999, 2005, ["E149"]);
+built(2000, 2006, ["E150"]);
+built(2002, 2013, ["E151"]);
+
+built(2004, 2017, ["E170"]);
+built(2004, 2017, ["E171"]);
+built(2005, 2017, ["E172"]);
+built(2005, 2017, ["E173"]);
+
+built(2005, null, ["E175"]);
+built(2005, null, ["E176"]);
+built(2006, null, ["E177"]);
+built(2017, null, ["E178"]);
+
+built(2005, 2021, ["E190"]);
+built(2005, 2021, ["E191"]);
+built(2007, 2021, ["E192"]);
+built(2006, 2020, ["E195"]);
+built(2006, 2020, ["E196"]);
+built(2008, 2020, ["E197"]);
+
+built(2026, null, ["E275"]);
+built(2018, null, ["E290"]);
+built(2019, null, ["E295"]);
+
+// ---------- Bases and hubs ----------
+// openCost / dailyCost are for an airport of size 1. Bigger airports cost more (HUB_SIZE_GROWTH per size point).
+// feeFactor / maintFactor: landing fees and maintenance checks cost this share of the normal price.
+// demandBonus: extra passengers on routes that start or end at the airport (0.05 = +5%).
+const HUB_TIERS = {
+  base: { name: "Base", openCost: 500000,  dailyCost: 1000,  feeFactor: 0.9,  maintFactor: 0.9, demandBonus: 0.05 },
+  hub:  { name: "Hub",  openCost: 5000000, dailyCost: 15000, feeFactor: 0.75, maintFactor: 0.8, demandBonus: 0.15 },
+};
+const HUB_SIZE_GROWTH = 1.45;    // each airport size point makes the costs this many times higher
+const HUB_CLOSE_FRACTION = 0.5;  // closing a hub costs this share of what it cost to open

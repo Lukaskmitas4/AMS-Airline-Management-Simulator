@@ -1,0 +1,319 @@
+// ---------- Maintenance ----------
+
+// Turns a 1 to 10 rating into a multiplier: 5 gives 1, and every 3 steps up doubles it
+// (1 gives 0.4, 10 gives 3.2).
+function ratingFactor(rating) {
+  return Math.pow(2, ((rating || 5) - 5) / 3);
+}
+
+function newMaintenance() {
+  return {
+    cycles: 0,   // pressurization cycles (one per flight), over the whole life of the plane
+    hours: 0,    // flight hours, over the whole life of the plane
+    wear: 0,     // 0 (like new) to 100 (worn out)
+    job: null,   // the check or repair in progress
+    since: {     // use since the last check of each kind
+      a: { hours: 0, flights: 0 },
+      c: { hours: 0, flights: 0 },
+      d: { hours: 0, flights: 0 },
+    },
+  };
+}
+
+function ensureMaint(plane) {
+  if (!plane.maint) plane.maint = newMaintenance();
+}
+
+// The maintenance numbers of a plane's model, with defaults for anything not filled in
+function maintSpec(plane) {
+  const model = modelOf(plane) || {};
+  const defaults = MAINTENANCE_DEFAULTS[model.category] || MAINTENANCE_DEFAULTS["Narrowbody"];
+  const price = referencePrice(model) || plane.price || 100000;
+
+  const spec = {
+    cycleLimit: model.pressurizationCycleLimit || defaults.cycleLimit,
+    maintRating: model.maintenanceRating || 5,
+    repairRating: model.repairCostRating || 5,
+    price: price,
+    checks: {},
+  };
+
+  ["a", "c", "d"].forEach(key => {
+    const hours = model[`${key}CheckIntervalHours`];
+    const flights = model[`${key}CheckIntervalFlights`];
+    const own = Boolean(hours || flights);   // if either interval is given, the defaults are not used
+    spec.checks[key] = {
+      intervalHours: own ? (hours || 0) : defaults[key].hours,
+      intervalFlights: own ? (flights || 0) : defaults[key].flights,
+      cost: model[`${key}CheckCost`] || Math.round(price * defaults[key].cost),
+      downtimeHours: model[`${key}CheckDowntimeHours`] || defaults[key].downtime,
+    };
+  });
+  return spec;
+}
+
+// How much of its pressurization life the plane has used (1 = at the limit)
+function lifeFraction(plane) {
+  return plane.maint.cycles / maintSpec(plane).cycleLimit;
+}
+
+// Older planes cost more: up to x2 at the cycle limit
+function ageFactor(plane) {
+  return 1 + CONFIG.ageCostFactor * Math.min(lifeFraction(plane), 1.5);
+}
+
+// How much of a check's interval is used (1 = due, 1.1 = grounded)
+function checkProgress(plane, key) {
+  const spec = maintSpec(plane).checks[key];
+  const since = plane.maint.since[key];
+  const parts = [];
+  if (spec.intervalHours) parts.push(since.hours / spec.intervalHours);
+  if (spec.intervalFlights) parts.push(since.flights / spec.intervalFlights);
+  return parts.length > 0 ? Math.max(...parts) : 0;
+}
+
+function checkCost(plane, key) {
+  return Math.round(maintSpec(plane).checks[key].cost * ageFactor(plane) * hubMaintFactor(plane));
+}
+
+// Game minutes the plane is out of service for a check
+function checkMinutes(plane, key) {
+  const spec = maintSpec(plane);
+  return spec.checks[key].downtimeHours * 60 * Math.sqrt(ratingFactor(spec.maintRating)) * hubMaintFactor(plane);
+}
+
+// Returns "" if the plane may fly, otherwise the reason it is grounded
+function groundedReason(plane) {
+  if (plane.grounded) return "Grounded by you";
+  if (plane.maint.cycles >= maintSpec(plane).cycleLimit) {
+    return "It has reached its pressurization cycle limit";
+  }
+  for (const key of ["d", "c", "a"]) {
+    if (checkProgress(plane, key) >= 1 + CONFIG.checkTolerance) {
+      return `${key.toUpperCase()} check overdue`;
+    }
+  }
+  return "";
+}
+
+// A short line for the plane card
+function maintenanceSummary(plane) {
+  const m = plane.maint;
+  const spec = maintSpec(plane);
+  const due = ["a", "c", "d"].filter(key => checkProgress(plane, key) >= 1).map(key => key.toUpperCase());
+  let text = `Wear ${Math.round(m.wear)}% · ${m.cycles.toLocaleString()} of ${spec.cycleLimit.toLocaleString()} cycles`;
+  if (lifeFraction(plane) >= 0.9) text += " · near end of life";
+  if (due.length > 0) text += ` · ${due.join(", ")} check due`;
+  return text;
+}
+
+// "A check: 62% (310 / 500 h, 210 / 600 flights)"
+function checkText(plane, key) {
+  const spec = maintSpec(plane).checks[key];
+  const since = plane.maint.since[key];
+  const parts = [];
+  if (spec.intervalHours) {
+    parts.push(`${Math.floor(since.hours).toLocaleString()} / ${spec.intervalHours.toLocaleString()} h`);
+  }
+  if (spec.intervalFlights) {
+    parts.push(`${since.flights.toLocaleString()} / ${spec.intervalFlights.toLocaleString()} flights`);
+  }
+  const progress = checkProgress(plane, key);
+  let flag = "";
+  if (progress >= 1 + CONFIG.checkTolerance) flag = " - OVERDUE, grounded";
+  else if (progress >= 1) flag = " - DUE";
+  return `${key.toUpperCase()} check: ${Math.round(progress * 100)}% (${parts.join(", ")})${flag}`;
+}
+
+// ---------- Doing the work ----------
+// Returns a message to show the player
+function startCheck(plane, key) {
+  if (plane.status !== "idle") {
+    return "The plane must be parked and ready: not flying, turning around or already in maintenance.";
+  }
+  const cost = checkCost(plane, key);
+  if (state.money < cost) return "Not enough money.";
+
+  const minutes = checkMinutes(plane, key);
+  state.money -= cost;
+  state.finance.checks += cost;
+  plane.status = "maintenance";
+  plane.maint.job = {
+    label: `${key.toUpperCase()} check`,
+    key: key,
+    totalMinutes: minutes,
+    minutesLeft: minutes,
+  };
+  addLog(`${plane.name} started its ${key.toUpperCase()} check ($${cost.toLocaleString()}, ${formatDuration(minutes)})`);
+  render();
+  return `${key.toUpperCase()} check started.`;
+}
+
+// An unscheduled repair after a fault
+function startRepair(plane, spec) {
+  let roll = Math.random();
+  let kind = REPAIR_KINDS[REPAIR_KINDS.length - 1];
+  for (const k of REPAIR_KINDS) {
+    if (roll < k.chance) {
+      kind = k;
+      break;
+    }
+    roll -= k.chance;
+  }
+
+  const cost = Math.round(spec.price * kind.costFraction * ratingFactor(spec.repairRating) * ageFactor(plane));
+  const minutes = kind.downtimeHours * 60 * (0.8 + Math.random() * 0.4);
+
+  state.money -= cost;   // a repair has to be paid, even if the money runs out
+  state.finance.repairs += cost;
+  plane.status = "maintenance";
+  plane.maint.job = { label: `${kind.name} repair`, totalMinutes: minutes, minutesLeft: minutes };
+  addLog(`Fault found on ${plane.name}: ${kind.name} repair, $${cost.toLocaleString()}, ` +
+         `out of service for ${formatDuration(minutes)}`);
+}
+
+// Called after every landing: counts the flight, adds wear, and may find a fault
+function recordLanding(plane, hours) {
+  const m = plane.maint;
+  const spec = maintSpec(plane);
+  const factor = ratingFactor(spec.maintRating) * ageFactor(plane);
+
+  m.hours += hours;
+  m.cycles += 1;
+  m.wear = Math.min(100, m.wear + (CONFIG.wearPerFlightHour * hours + CONFIG.wearPerCycle) * factor);
+  ["a", "c", "d"].forEach(key => {
+    m.since[key].hours += hours;
+    m.since[key].flights += 1;
+  });
+
+  const overdue = ["a", "c", "d"].some(key => checkProgress(plane, key) >= 1);
+  const chance = CONFIG.failurePerFlight * factor * (0.5 + m.wear / 25) *
+                 (overdue ? CONFIG.overdueFailureFactor : 1);
+  if (Math.random() < Math.min(chance, 0.5)) startRepair(plane, spec);
+}
+
+// Called every game step for a plane in maintenance
+function tickMaintenance(plane, minutes) {
+  const job = plane.maint.job;
+  if (!job) {
+    plane.status = "idle";
+    return;
+  }
+  job.minutesLeft -= minutes;
+  if (job.minutesLeft <= 0) finishJob(plane);
+}
+
+function finishJob(plane) {
+  const m = plane.maint;
+  const job = m.job;
+
+  if (job.key) {   // a scheduled check
+    const includes = { a: ["a"], c: ["a", "c"], d: ["a", "c", "d"] }[job.key];
+    includes.forEach(key => { m.since[key] = { hours: 0, flights: 0 }; });
+    const reduction = { a: 10, c: 40, d: 100 }[job.key];
+    const floor = 25 * Math.min(1, lifeFraction(plane));   // an old plane never gets fully like new
+    m.wear = Math.max(floor, m.wear - reduction);
+  }
+
+  if (job.refit) setSeatConfig(plane, job.refit);   // a cabin refit: the new seating takes effect now
+  m.job = null;
+  plane.status = "idle";
+  addLog(`${plane.name} is back in service after its ${job.label}`);
+}
+
+// ---------- The Maintenance panel ----------
+const maintEls = {};   // plane id -> its row on the panel
+
+function buildMaintenanceRow(plane) {
+  const root = document.createElement("div");
+  root.className = "maint-row";
+  root.innerHTML = `
+    <h3></h3>
+    <p class="m-state"></p>
+    <progress class="m-job" max="100" value="0"></progress>
+    <div class="m-checks"></div>
+    <p class="m-info"></p>
+    <div class="m-buttons"></div>
+    <p class="m-message"></p>`;
+
+  const els = {
+    root: root,
+    name: root.querySelector("h3"),
+    state: root.querySelector(".m-state"),
+    job: root.querySelector(".m-job"),
+    info: root.querySelector(".m-info"),
+    message: root.querySelector(".m-message"),
+    checks: {},
+    buttons: {},
+  };
+
+  ["a", "c", "d"].forEach(key => {
+    const line = document.createElement("p");
+    const bar = document.createElement("progress");
+    bar.max = 120;
+    bar.value = 0;
+    root.querySelector(".m-checks").append(line, bar);
+    els.checks[key] = { line: line, bar: bar };
+
+    const button = document.createElement("button");
+    button.addEventListener("click", () => {
+      els.message.textContent = startCheck(plane, key);
+    });
+    root.querySelector(".m-buttons").appendChild(button);
+    els.buttons[key] = button;
+  });
+
+  const seatButton = document.createElement("button");
+  seatButton.textContent = "Change seating";
+  seatButton.addEventListener("click", () => openRefitDialog(plane));
+  root.querySelector(".m-buttons").appendChild(seatButton);
+  els.seatButton = seatButton;
+
+  document.getElementById("maintenance").appendChild(root);
+  maintEls[plane.id] = els;
+}
+
+function removeMaintenanceRow(planeId) {
+  if (!maintEls[planeId]) return;
+  maintEls[planeId].root.remove();
+  delete maintEls[planeId];
+}
+
+function renderMaintenance() {
+  state.planes.forEach(plane => {
+    const els = maintEls[plane.id];
+    if (!els) return;
+
+    const m = plane.maint;
+    const spec = maintSpec(plane);
+    els.name.textContent = `${plane.name} · ${plane.modelName}`;
+
+    if (plane.status === "maintenance" && m.job) {
+      const remaining = Math.max(0, m.job.minutesLeft);
+      els.state.textContent = `${m.job.label}: back in service at ` +
+        `${formatStamp(state.clockMs + remaining * 60000)} (in ${formatDuration(remaining)}${realTimeNote(remaining)})`;
+      els.job.value = 100 - (m.job.minutesLeft / m.job.totalMinutes) * 100;
+    } else {
+      const grounded = groundedReason(plane);
+      els.state.textContent = grounded ? `Grounded: ${grounded}` : "In service";
+      els.job.value = 0;
+    }
+
+    ["a", "c", "d"].forEach(key => {
+      const progress = checkProgress(plane, key);
+      els.checks[key].line.textContent = checkText(plane, key);
+      els.checks[key].line.className = progress >= 1 ? "due" : "";
+      els.checks[key].bar.value = Math.min(120, progress * 100);
+      els.buttons[key].textContent =
+        `${key.toUpperCase()} check ($${checkCost(plane, key).toLocaleString()}, ${formatDuration(checkMinutes(plane, key))})`;
+      els.buttons[key].disabled = plane.status !== "idle";
+    });
+
+    els.seatButton.disabled = plane.status !== "idle";
+
+    els.info.textContent =
+      `Wear ${Math.round(m.wear)}% · cycles ${m.cycles.toLocaleString()} / ${spec.cycleLimit.toLocaleString()} ` +
+      `(${Math.round(lifeFraction(plane) * 100)}% of life) · maintenance rating ${spec.maintRating}/10 · ` +
+      `repair cost rating ${spec.repairRating}/10 · age cost factor ×${ageFactor(plane).toFixed(2)}`;
+  });
+}
