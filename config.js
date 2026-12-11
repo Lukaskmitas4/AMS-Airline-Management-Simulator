@@ -1,8 +1,8 @@
 // ---------- Settings: change these to tune the game ----------
 const CONFIG = {
   tickMs: 1000,              // one game tick every 1000 ms (1 second)
-  turnaroundMinutes: 30,     // time on the ground after landing
-  startMoney: 5000000,
+  turnaroundMinutes: 40,     // time on the ground after landing
+  startMoney: 15000000,
 
   // ---------- Cabin refit (changing the seating of a plane you own) ----------
   refitCostFraction: 0.05,   // changing the whole cabin costs this share of the model's price (less if less is changed)
