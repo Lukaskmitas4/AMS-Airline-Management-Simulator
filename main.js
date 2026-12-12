@@ -42,6 +42,14 @@ authReady.then(user => {
     location.replace("login.html");
     return;
   }
-  startGame(user);
-  document.getElementById("auth-cover").remove();
+  try {
+    startGame(user);
+    document.getElementById("auth-cover").remove();
+  } catch (error) {
+    document.getElementById("auth-cover").textContent = "The game could not start: " + error.message;
+    throw error;
+  }
+}).catch(error => {
+  const cover = document.getElementById("auth-cover");
+  if (cover) cover.textContent = "Login failed: " + (error.message || error);
 });
