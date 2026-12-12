@@ -369,5 +369,8 @@ body.dark .map-tiles { filter: invert(100%) hue-rotate(180deg) brightness(95%) c
 
 .hub-tier { font-size: 0.85rem; font-weight: normal; opacity: 0.7; }
 
+#auth-cover { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center;
+              padding: 1rem; text-align: center; background: #14181d; color: #e6e6e6; font-size: 1.2rem; }
+
 /* Must stay last: hidden things stay hidden whatever else is set on them */
 .hidden { display: none !important; }

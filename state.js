@@ -26,7 +26,7 @@ const state = {
 let gameSpeed = 1;
 
 // ---------- Save / load ----------
-const SAVE_KEY = "airline-sim-save";
+let SAVE_KEY = "airline-sim-save";   // main.js adds the account id, so every account has its own save
 const SAVE_VERSION = 3;   // raise this number whenever the saved data format changes
 let resetting = false;    // stops auto-save from re-saving while we reset
 

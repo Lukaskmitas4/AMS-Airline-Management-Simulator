@@ -1,4 +1,7 @@
 // ---------- Start ----------
+function startGame(user) {
+adoptOldSave(user);
+SAVE_KEY = "airline-sim-save-" + user.uid;   // every account has its own save
 const loaded = loadGame();   // must happen before the page elements are built
 
 if (!loaded) {
@@ -19,6 +22,11 @@ showPanel("fleet");   // start with the fleet panel open
 state.planes.forEach(buildPlaneElement);
 
 buildResetButton();
+document.getElementById("account-name").textContent = user.displayName || user.email || "player";
+document.getElementById("logout").addEventListener("click", () => {
+  saveGame();
+  logOut();
+});
 if (typeof L !== "undefined") {   // skip the map if Leaflet could not load
   buildMap();
   startMapAnimation();
@@ -26,3 +34,14 @@ if (typeof L !== "undefined") {   // skip the map if Leaflet could not load
 
 render();
 setInterval(tick, CONFIG.tickMs);
+}
+
+// The game starts once we know who is logged in. Nobody logged in: go to the login page.
+authReady.then(user => {
+  if (!user) {
+    location.replace("login.html");
+    return;
+  }
+  startGame(user);
+  document.getElementById("auth-cover").remove();
+});

@@ -221,12 +221,37 @@ const PLANE_MODELS = [
   { id: "B789", name: "Boeing 787-9",      manufacturer: "Boeing",  category: "Widebody",     seats: 402, speedKmh: 903, price: 250000, rangeKm: 15110, minRunwayM: 2700, fuelBurnKgPerHour: 5100 },
   { id: "B78X", name: "Boeing 787-10",     manufacturer: "Boeing",  category: "Widebody",     seats: 434, speedKmh: 903, price: 250000, rangeKm: 13890, minRunwayM: 2900, fuelBurnKgPerHour: 5400 },
   
+  
+  { id: "B461", name: "BAe 146-100",        manufacturer: "British Aerospace", category: "Regional Jet", seats: 93,  speedKmh: 767, price: 40000, rangeKm: 3870, minRunwayM: 1195,  fuelBurnKgPerHour: 2230 },
+  { id: "B462", name: "BAe 146-200",        manufacturer: "British Aerospace", category: "Regional Jet", seats: 112, speedKmh: 767, price: 40000, rangeKm: 3650, minRunwayM: 1390,  fuelBurnKgPerHour: 2240 },
+  { id: "B463", name: "BAe 146-300",        manufacturer: "British Aerospace", category: "Regional Jet", seats: 128, speedKmh: 767, price: 40000, rangeKm: 3340, minRunwayM: 1535,  fuelBurnKgPerHour: 2290 },
 
-  { id: "xxxx", name: "crj",        manufacturer: "crj", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
 
-  { id: "xxxx", name: "bae",        manufacturer: "bae", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+  { id: "BE99", name: "Beechcraft Model 99",       manufacturer: "Beechcraft", category: "Turboprop", seats: 17, speedKmh: 410, price: 40000, rangeKm: 1690, minRunwayM: 975,   fuelBurnKgPerHour: 270 },
+  { id: "BE20", name: "Beechcraft Model B200",     manufacturer: "Beechcraft", category: "Turboprop", seats: 11, speedKmh: 505, price: 40000, rangeKm: 2100, minRunwayM: 1615,  fuelBurnKgPerHour: 310 },
+  { id: "B350", name: "King Air 300",              manufacturer: "Beechcraft", category: "Turboprop", seats: 10, speedKmh: 500, price: 40000, rangeKm: 2705, minRunwayM: 1204,  fuelBurnKgPerHour: 350 },
+  { id: "B35I", name: "King Air 350i",             manufacturer: "Beechcraft", category: "Turboprop", seats: 11, speedKmh: 530, price: 40000, rangeKm: 2667, minRunwayM: 1006,  fuelBurnKgPerHour: 290 },
 
-  { id: "xxxx", name: "cessna",        manufacturer: "cessna", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+  { id: "B19C", name: "Beechcraft 1900C",             manufacturer: "Beechcraft", category: "Turboprop", seats: 19, speedKmh: 485, price: 40000, rangeKm: 740,  minRunwayM: 1000,  fuelBurnKgPerHour: 355 },
+  { id: "B19D", name: "Beechcraft 1900D",             manufacturer: "Beechcraft", category: "Turboprop", seats: 19, speedKmh: 518, price: 40000, rangeKm: 1120, minRunwayM: 1180,  fuelBurnKgPerHour: 415 },
+
+
+  { id: "CRJ1", name: "Bombardier CRJ100",          manufacturer: "Bombardier", category: "Regional jet", seats: 50, speedKmh: 786, price: 40000, rangeKm: 1820, minRunwayM: 1770,  fuelBurnKgPerHour: 1700 },
+  { id: "CR1L", name: "Bombardier CRJ100LR",        manufacturer: "Bombardier", category: "Regional jet", seats: 50, speedKmh: 786, price: 40000, rangeKm: 3056, minRunwayM: 1920,  fuelBurnKgPerHour: 1750 },
+  { id: "CRJ2", name: "Bombardier CRJ200",          manufacturer: "Bombardier", category: "Regional jet", seats: 50, speedKmh: 786, price: 40000, rangeKm: 1824, minRunwayM: 1770,  fuelBurnKgPerHour: 1560 },
+  { id: "CR2L", name: "Bombardier CRJ200LR",        manufacturer: "Bombardier", category: "Regional jet", seats: 50, speedKmh: 786, price: 40000, rangeKm: 3148, minRunwayM: 1920,  fuelBurnKgPerHour: 1600 },
+  
+  { id: "CRJ1", name: "Bombardier CRJ100",          manufacturer: "Bombardier", category: "Regional jet", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+  { id: "CRJ1", name: "Bombardier CRJ100",          manufacturer: "Bombardier", category: "Regional jet", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+  { id: "CRJ1", name: "Bombardier CRJ100",          manufacturer: "Bombardier", category: "Regional jet", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+  { id: "CRJ1", name: "Bombardier CRJ100",          manufacturer: "Bombardier", category: "Regional jet", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+
+
+
+  { id: "C408", name: "Cessna 408P",                    manufacturer: "Cessna", category: "Turboprop", seats: 19, speedKmh: 390, price: 40000, rangeKm: 715,  minRunwayM: 1116,  fuelBurnKgPerHour: 410 },
+  { id: "C208", name: "Cessna 208",                     manufacturer: "Cessna", category: "Turboprop", seats: 12, speedKmh: 335, price: 40000, rangeKm: 1100, minRunwayM: 626,   fuelBurnKgPerHour: 155 },
+  { id: "C2GC", name: "Cessna 208B Grand Caravan",      manufacturer: "Cessna", category: "Turboprop", seats: 14, speedKmh: 335, price: 40000, rangeKm: 1280, minRunwayM: 738,   fuelBurnKgPerHour: 160 },
+  { id: "C2EX", name: "Cessna 208B Grand Caravan EX",   manufacturer: "Cessna", category: "Turboprop", seats: 14, speedKmh: 350, price: 40000, rangeKm: 1275, minRunwayM: 569,   fuelBurnKgPerHour: 180 },
 
 
   { id: "DH6A", name: "DHC 6-100",        manufacturer: "De Havilland Canada", category: "Turboprop", seats: 19, speedKmh: 278, price: 40000, rangeKm: 1435, minRunwayM: 366,  fuelBurnKgPerHour: 220 },
@@ -287,6 +312,22 @@ const PLANE_MODELS = [
   { id: "E275", name: "Embraer E175-E2",  manufacturer: "Embraer", category: "Regional jet", seats: 90,  speedKmh: 833, price: 120000, rangeKm: 3730,  minRunwayM: 1740, fuelBurnKgPerHour: 1000 },
   { id: "E290", name: "Embraer E190-E2",  manufacturer: "Embraer", category: "Regional jet", seats: 114, speedKmh: 833, price: 120000, rangeKm: 5270,  minRunwayM: 1650, fuelBurnKgPerHour: 1380 },
   { id: "E295", name: "Embraer E195-E2",  manufacturer: "Embraer", category: "Regional jet", seats: 146, speedKmh: 833, price: 120000, rangeKm: 4550,  minRunwayM: 1800, fuelBurnKgPerHour: 1500 },
+
+
+  { id: "xxxx", name: "fokker",        manufacturer: "bae", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+
+
+
+
+  { id: "xxxx", name: "lockheed martin",        manufacturer: "bae", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+
+
+  { id: "xxxx", name: "mcdonnel douglas",        manufacturer: "bae", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+
+
+  { id: "xxxx", name: "saab",        manufacturer: "bae", category: "Turboprop", seats: 40, speedKmh: 500, price: 40000, rangeKm: 1400, minRunwayM: 950,  fuelBurnKgPerHour: 460 },
+
+
 
 
 ];
@@ -422,6 +463,34 @@ const MARKET = {
   B788: { status: "Production",      priceNew:  248000000,  priceUsed: 245000000 }, 
   B789: { status: "Production",      priceNew:  293000000,  priceUsed: 290000000 }, 
   B78X: { status: "Production",      priceNew:  338000000,  priceUsed: 335000000 }, 
+
+
+  B461: { status: "outOfProduction", priceUsed: 3000000 }, 
+  B462: { status: "outOfProduction", priceUsed: 4500000 }, 
+  B463: { status: "outOfProduction", priceUsed: 5900000 }, 
+
+
+  BE99: { status: "outOfProduction", priceUsed: 700000 }, 
+  BE20: { status: "outOfProduction", priceUsed: 3500000 }, 
+  B350: { status: "outOfProduction", priceUsed: 4000000 }, 
+  B35I: { status: "outOfProduction", priceUsed: 6500000 }, 
+
+  B19C: { status: "outOfProduction", priceUsed: 1800000 }, 
+  B19D: { status: "outOfProduction", priceUsed: 3200000 }, 
+
+
+  C408: { status: "Production",      priceNew:  8350000,  priceUsed: 8000000 }, 
+  C208: { status: "Production",      priceNew:  2450000,  priceUsed: 2200000 }, 
+  C2GC: { status: "outOfProduction", priceUsed: 2200000 }, 
+  C2EX: { status: "Production",      priceNew:  2950000,  priceUsed: 2700000 }, 
+
+  CRJ1: { status: "outOfProduction", priceUsed: 1500000 }, 
+  CR1L: { status: "outOfProduction", priceUsed: 2000000 }, 
+  CRJ2: { status: "outOfProduction", priceUsed: 4500000 }, 
+  CR2L: { status: "outOfProduction", priceUsed: 6000000 }, 
+
+
+
 
 
   DH6A: { status: "outOfProduction", priceUsed: 1800000 }, 
@@ -601,7 +670,35 @@ built(2014, null, ["B789"]);
 built(2018, null, ["B78X"]);
 
 
+// British Aerospace
+built(1983, 1992, ["B461"]);
+built(1983, 1993, ["B462"]);
+built(1988, 1993, ["B463"]);
+
+
+// Beechcraft
+built(1968, 1986, ["BE99"]);
+built(1981, 2009, ["BE20"]);
+built(1984, 1994, ["B350"]);
+built(2009, 2020, ["B35I"]);
+
+built(1984, 1991, ["B19C"]);
+built(1991, 2002, ["B19C"]);
+
+
 // Bombardier
+built(1992, 1996, ["CRJ1"]);
+built(1992, 1996, ["CR1L"]);
+built(1996, 2006, ["CRJ2"]);
+built(1996, 2006, ["CR2L"]);
+
+
+
+// Cessna
+built(2023, null, ["C408"]);
+built(1984, null, ["C208"]);
+built(1990, 2013, ["C2GC"]);
+built(2013, null, ["C2EX"]);
 
 
 // DHC 6
